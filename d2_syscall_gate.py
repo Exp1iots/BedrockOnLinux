@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Reroute Dungeons II's direct syscalls through Wine's syscall gate.
+
+Why: the game's protection layer issues raw `syscall` instructions (4 static
+gadgets in .text plus one gadget it copies into a runtime-allocated page).
+Under Wine on Linux those reach the Linux kernel with Windows syscall numbers
+and return garbage; the first one (NtAllocateVirtualMemory, SSN 0x18) comes
+back as sched_yield's 0, the game reads that as success-with-NULL-base, skips
+building its dispatch page, and crashes at +0x80d82da dereferencing the null
+pointer (see crash.txt).
+
+Wine (wow64 builds) maps a real NT syscall dispatcher at 0x7ffe1000 and its
+own ntdll stubs call it through exactly this convention. This script patches
+the game's gadgets in memory to call that gate instead, NOPs the return-
+address shuffle in the 49 dispatch trampolines (our gadget returns through
+the stack, not r15), and updates the integrity constants that hash the old
+gadget bytes. It patches the running, decrypted image only; nothing on disk
+changes and nothing is written unless every expected byte pattern verifies
+first.
+
+Usage (from another terminal, while the launcher is at the game's splash):
+    sudo python3 d2_syscall_gate.py            # wait, patch, report
+    sudo python3 d2_syscall_gate.py --dry-run  # verify patterns only
+    python3 d2_syscall_gate.py --selftest \
+        ~/.local/share/bedrock-on-linux/logs/decrypted/Dungeons-WinGDK-Shipping.exe
+
+Needs root (ptrace on a process started by the GUI launcher).
+"""
+
+import argparse
+import ctypes
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+
+IMAGE_BASE = 0x140000000
+TEXT_RVA = 0x1000
+TEXT_SIZE = 0x8224BEB
+GAME_PID = None
+EXE_NAME = "Dungeons-WinGDK-Shipping.exe"
+
+# Cave stub: call qword ptr [0x7ffe1000]; not r15; ret
+# The "not r15" belongs to the gadget's obfuscation -- it decrypts the
+# return address the gadget parked in r15 around the syscall.
+GATE_STUB = (bytes.fromhex("ff14250010fe7f") + b"\x49\xf7\xd7" + b"\xc3")
+assert len(GATE_STUB) == 11
+GATE_CALL = bytes.fromhex("ff14250010fe7f") + b"\xc3"
+assert len(GATE_CALL) == 8
+
+# not [rsp]; xchg [rsp],r15; syscall; not r15; xchg [rsp],r15; ret
+OLD_STATIC = bytes.fromhex("48f714244c873c240f0549f7d74c873c24c3")
+STATIC_SITES = (0x80CA6E4, 0x80CA7C2, 0x80CA835)
+# variant: not [rsp]; xchg [rsp],r15; syscall  (tamper-sink tail kept as-is)
+OLD_STATIC_SHORT = bytes.fromhex("48f714244c873c240f05")
+VARIANT_SITE = 0x80CA8AB
+
+# movabs rcx, <syscall;xchg [rsp],r15;ret;nop gadget>
+OLD_IMM = bytes.fromhex("48b90f054c873c24c390")
+IMM_SITE = 0x80AE524
+
+# cmp r10,0x97e7 -- integrity check on the dynamic gadget's high word
+OLD_CMP = bytes.fromhex("4981fae7970000")
+NEW_CMP = bytes.fromhex("4981fa7fd70000")  # 0xc37f | 0x1725 == 0xd77f
+
+# dispatch trampolines: xchg [rsp],r15; jmp [rip+rel32] -> 0x14ae76fe0.
+# The trampoline parks the return address in r15; our gadget returns through
+# the stack instead, so the xchg must go (4 bytes -> nops).  The trampolines'
+# integrity checks verify the word before the xchg and the jmp opcode after
+# it, not the xchg itself.
+TRAMP_XCHG = bytes.fromhex("4c873c24")
+TRAMP_JMP = bytes.fromhex("ff25")
+DYNAMIC_TABLE_RVA = 0xAE76FE0
+
+PTRACE_ATTACH = 16
+PTRACE_DETACH = 17
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def _maps(pid):
+    try:
+        with open("/proc/%s/maps" % pid) as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _scan_maps(maps, exe_name):
+    """Return (base, reason) if this process looks like the game image."""
+    for line in maps.splitlines():
+        rng, perms, rest = line.split(" ", 2)
+        start = int(rng.split("-", 1)[0], 16)
+        if start == IMAGE_BASE:
+            return IMAGE_BASE, "mapping at image base"
+    for line in maps.splitlines():
+        rng, perms, off, _dev, _inode, pathname = (line.split(" ", 5) +
+                                                   ["", "", ""])[:6]
+        if pathname.rstrip().endswith(exe_name):
+            return int(rng.split("-", 1)[0], 16), "file-backed %s" % pathname
+    for line in maps.splitlines():
+        rng, perms = line.split(" ", 2)[:2]
+        start, end = (int(x, 16) for x in rng.split("-"))
+        if "x" in perms and end - start == 0xBDEB000:
+            return start, "anonymous exec mapping of SizeOfImage"
+    return None, None
+
+
+def find_game_pid(exe_name, timeout):
+    """Poll /proc for the game image; log hints while waiting."""
+    deadline = time.time() + timeout
+    last_hint = None
+    while time.time() < deadline:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            maps = _maps(entry)
+            if not maps:
+                continue
+            base, reason = _scan_maps(maps, exe_name)
+            if base is not None:
+                return int(entry), base, reason
+            if "Dungeons" in maps or "Dungeons" in _cmdline(entry):
+                last_hint = (entry, maps)
+        time.sleep(0.05)
+    if last_hint is not None:
+        pid, maps = last_hint
+        log("\nlast candidate seen: pid %s; its mappings near the image:"
+            % pid)
+        for line in maps.splitlines():
+            start = int(line.split("-", 1)[0], 16)
+            if 0x100000000 <= start < 0x200000000:
+                log("  " + line)
+    return None, None, None
+
+
+def _cmdline(pid):
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as fh:
+            return fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def stop_process(pid):
+    """PTRACE_ATTACH every thread and wait for each to reach tracing stop."""
+    tids = os.listdir("/proc/%d/task" % pid)
+    attached = []
+    try:
+        for tid in tids:
+            tid = int(tid)
+            if libc.ptrace(PTRACE_ATTACH, tid, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(),
+                              "PTRACE_ATTACH %d failed" % tid)
+            attached.append(tid)
+        deadline = time.time() + 5
+        pending = set(attached)
+        while pending and time.time() < deadline:
+            for tid in list(pending):
+                try:
+                    with open("/proc/%d/stat" % tid) as fh:
+                        state = fh.read().rsplit(")", 1)[1].split()[0]
+                except OSError:
+                    pending.discard(tid)
+                    continue
+                if state in ("t", "T"):
+                    pending.discard(tid)
+            if pending:
+                time.sleep(0.01)
+        if pending:
+            raise RuntimeError("threads never stopped: %s" % sorted(pending))
+    except Exception:
+        for tid in attached:
+            libc.ptrace(PTRACE_DETACH, tid, 0, 0)
+        raise
+    return attached
+
+
+def resume(detached):
+    for tid in detached:
+        if libc.ptrace(PTRACE_DETACH, tid, 0, 0) != 0:
+            log("warning: PTRACE_DETACH %d failed: %s"
+                % (tid, os.strerror(ctypes.get_errno())))
+
+
+def read_mem(fh, addr, size):
+    fh.seek(addr)
+    return fh.read(size)
+
+
+def write_mem(fh, addr, data):
+    fh.seek(addr)
+    fh.write(data)
+
+
+
+def widen_teb_stacks(fh, pid):
+    """Raise each thread's recorded TEB StackBase by 64 KiB.
+
+    The game runs some protected code with rsp at the very top of the thread
+    stack and expects the access violation that follows to be dispatched to
+    its own SEH handler. Wine refuses handler frames outside the TEB's
+    recorded stack limits, and in this engine the page above the stack is
+    the read-only apisetschema.dll mapping. Raising StackBase in each
+    thread's TEB keeps Wine's check happy without touching mapped pages.
+
+    A TEB is located by its TIB: StackBase/StackLimit qwords that exactly
+    bound one of the process's rw stack regions.
+    """
+    regions = []
+    for line in _maps(pid).splitlines():
+        parts = line.split(" ", 3)
+        rng, perms = parts[0], parts[1]
+        if "rw" not in perms:
+            continue
+        lo, hi = (int(x, 16) for x in rng.split("-"))
+        regions.append((lo, hi))
+
+    fixed = 0
+    for slo, shi in regions:
+        ssize = shi - slo
+        if ssize < (1 << 20) or ssize > (64 << 20):
+            continue
+        needle = struct.pack("<QQ", shi, slo)
+        for rlo, rhi in regions:
+            rsize = rhi - rlo
+            if rsize > 8 << 20:
+                continue
+            try:
+                data = read_mem(fh, rlo, rsize)
+            except (OSError, RuntimeError):
+                continue
+            off = data.find(needle)
+            while off != -1 and off % 8 == 0:
+                addr = rlo + off
+                new_base = shi + 0x10000
+                write_mem(fh, addr, struct.pack("<Q", new_base))
+                check = struct.unpack("<Q", read_mem(fh, addr, 8))[0]
+                if check == new_base:
+                    fixed += 1
+                    log("TEB at %#x: StackBase %#x -> %#x"
+                        % (addr, shi, new_base))
+                off = data.find(needle, off + 8)
+    log("widened %d TEB stack(s)" % fixed)
+    return fixed
+
+
+def find_cave(text, text_rva, size=11):
+    """Find a run of int3 padding in .text to host the gate-call cave."""
+    for pad in (b"\xcc" * size, b"\x90" * size, b"\x00" * size):
+        off = text.find(pad)
+        if off != -1:
+            return text_rva + off, pad
+    return None, None
+
+
+def verify_and_patch(fh, base, dry_run, tids=None):
+    """Verify every pattern, then write. Returns a description list."""
+    plans = []  # (addr, expected, replacement, label)
+
+    text = read_mem(fh, base + TEXT_RVA, TEXT_SIZE)
+
+    cave_rva, pad = find_cave(text, TEXT_RVA)
+    if cave_rva is None:
+        raise RuntimeError("no code cave found in .text for the gate stub")
+    log("gate stub cave at +0x%x (was %s padding)"
+        % (cave_rva, pad[:2].hex()))
+    gate_stub = GATE_STUB  # call [0x7ffe1000]; not r15; ret
+    assert len(gate_stub) <= len(pad)
+
+    v1 = bool(os.environ.get("D2_V1"))
+    # v2 (default): keep every byte of the obfuscated wrapper and replace
+    # only "syscall; not r15" with a call into the cave.  v1 (D2_V1=1):
+    # replace the whole gadget with a bare gate call.
+    for rva in STATIC_SITES:
+        if v1:
+            repl = GATE_CALL + b"\x90" * 10
+        else:
+            site = rva + 8  # offset of "0f 05 49 f7 d7" inside OLD_STATIC
+            rel = cave_rva - (site + 5)
+            repl = (OLD_STATIC[:8] + b"\xe8" + struct.pack("<i", rel)
+                    + OLD_STATIC[13:])
+        assert len(repl) == len(OLD_STATIC)
+        plans.append((base + rva, OLD_STATIC, repl,
+                      "static syscall gadget +0x%x" % rva))
+
+    # The dynamic-gadget builder: the movabs immediate IS the gadget code
+    # copied to a runtime page; point it at gate-call code instead.
+    plans.append((base + IMM_SITE, OLD_IMM, b"\x48\xb9" + GATE_CALL,
+                  "dynamic-gadget immediate +0x%x" % IMM_SITE))
+
+    # The variant gadget (tamper-sink tail): full replacement, as before.
+    plans.append((base + VARIANT_SITE, OLD_STATIC_SHORT,
+                  GATE_CALL + b"\x90" * 2,
+                  "variant syscall gadget +0x%x" % VARIANT_SITE))
+
+    # Integrity constants that verify the dynamic gadget's bytes.
+    cmp_sites = [TEXT_RVA + m.start()
+                 for m in re.finditer(re.escape(OLD_CMP), text)]
+    for rva in cmp_sites:
+        plans.append((base + rva, OLD_CMP, NEW_CMP,
+                      "integrity constant +0x%x" % rva))
+
+    # Dispatch trampolines: v2 keeps them (the game's initializer runs and
+    # populates the table itself); v1 parks the return address on the stack
+    # instead of r15, so the xchg must go.
+    tramp_sites = []
+    if v1:
+        for m in re.finditer(re.escape(TRAMP_XCHG + TRAMP_JMP), text):
+            o = m.start()
+            rel = struct.unpack_from("<i", text, o + 6)[0]
+            if TEXT_RVA + o + 10 + rel == DYNAMIC_TABLE_RVA:
+                tramp_sites.append(TEXT_RVA + o)
+        for rva in tramp_sites:
+            plans.append((base + rva, TRAMP_XCHG, b"\x90" * 4,
+                          "trampoline xchg +0x%x" % rva))
+
+    # verify everything first; abort before any write on any mismatch
+    for addr, expected, _, label in plans:
+        actual = read_mem(fh, addr, len(expected))
+        if actual != expected:
+            raise RuntimeError(
+                "%s: bytes do not match\n  expected %s\n  found    %s"
+                % (label, expected.hex(), actual.hex()))
+    log("verified %d patch site(s): %d gadget(s), %d integrity constant(s)"
+        % (len(plans), len(STATIC_SITES) + 2, len(cmp_sites)))
+
+    if dry_run:
+        log("dry run: nothing written")
+        return plans
+
+    # Cave last-ish: write the gate stub first so the gadget calls land on
+    # valid code the moment the gadget bytes change.
+    plans.append((base + cave_rva, pad, gate_stub + pad[len(gate_stub):],
+                  "gate stub cave +0x%x" % cave_rva))
+    for addr, _, replacement, label in plans:
+        write_mem(fh, addr, replacement)
+        check = read_mem(fh, addr, len(replacement))
+        if check != replacement:
+            raise RuntimeError("%s: write did not stick" % label)
+    log("wrote %d patch site(s)" % len(plans))
+    if os.environ.get("D2_FIX_TEB") and GAME_PID:
+        widen_teb_stacks(fh, GAME_PID)
+    return plans
+
+
+def selftest(path):
+    """Apply the patches to a copy of the decrypted exe and disassemble."""
+    with open(path, "rb") as fh:
+        image = bytearray(fh.read())
+    pe = struct.unpack_from("<I", image, 0x3C)[0]
+    nsec = struct.unpack_from("<H", image, pe + 6)[0]
+    opt = struct.unpack_from("<H", image, pe + 20)[0]
+    first = pe + 24 + opt
+    text = None
+    for i in range(nsec):
+        o = first + 40 * i
+        if image[o:o + 8].rstrip(b"\0") == b".text":
+            _vsize, va, rsize, rptr = struct.unpack_from("<IIII", image, o + 8)
+            text = (va, rsize, rptr)
+    if not text:
+        sys.exit("selftest: no .text section")
+    va, rsize, rptr = text
+
+    def file_off(rva):
+        return rptr + (rva - va)
+
+    patched = 0
+    for rva in STATIC_SITES:
+        o = file_off(rva)
+        assert bytes(image[o:o + len(OLD_STATIC)]) == OLD_STATIC, hex(rva)
+        image[o:o + 18] = GATE_CALL + b"\x90" * 10
+        patched += 1
+    o = file_off(VARIANT_SITE)
+    assert bytes(image[o:o + 10]) == OLD_STATIC_SHORT
+    image[o:o + 10] = GATE_CALL + b"\x90" * 2
+    patched += 1
+    o = file_off(IMM_SITE)
+    assert bytes(image[o:o + len(OLD_IMM)]) == OLD_IMM
+    image[o:o + 10] = b"\x48\xb9" + GATE_CALL
+    patched += 1
+    blob = bytes(image[rptr:rptr + rsize])
+    n = 0
+    for m in re.finditer(re.escape(OLD_CMP), blob):
+        s = rptr + m.start()
+        image[s:s + 7] = NEW_CMP
+        n += 1
+    patched += n
+    t = 0
+    for m in re.finditer(re.escape(TRAMP_XCHG + TRAMP_JMP), blob):
+        o = m.start()
+        rel = struct.unpack_from("<i", blob, o + 6)[0]
+        if va + o + 10 + rel == DYNAMIC_TABLE_RVA:
+            image[rptr + o:rptr + o + 4] = b"\x90" * 4
+            t += 1
+    patched += t
+    log("selftest: %d site(s) patched cleanly (%d trampoline xchgs)"
+        % (patched, t))
+
+    for rva, size in [(0x80CA6D8, 0x40), (0x80CA8A0, 0x30),
+                      (0x80AE51C, 0x20), (0x80D8270, 0x90)]:
+        open("/tmp/d2selftest.bin", "wb").write(
+            bytes(image[file_off(rva):file_off(rva) + size]))
+        out = subprocess.run(
+            ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M",
+             "intel", "--adjust-vma", hex(IMAGE_BASE + rva),
+             "/tmp/d2selftest.bin"], capture_output=True, text=True).stdout
+        log("--- +%x after patch ---" % rva)
+        log("\n".join(out.splitlines()[7:]))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--exe-name", default=EXE_NAME)
+    ap.add_argument("--wait", type=float, default=120,
+                    help="seconds to wait for the game process")
+    ap.add_argument("--image-base", type=lambda s: int(s, 0), default=IMAGE_BASE)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--selftest", metavar="DECRYPTED_EXE")
+    args = ap.parse_args()
+
+    if args.selftest:
+        selftest(args.selftest)
+        return
+
+    if os.geteuid() != 0:
+        sys.exit("needs root to ptrace the launcher's game process "
+                 "(run with sudo)")
+
+    log("waiting for the game image (start the game now)...")
+    pid, base, reason = find_game_pid(args.exe_name, args.wait)
+    if pid is None:
+        sys.exit("game image not found within %g s" % args.wait)
+    GAME_PID = pid
+    log("found game process %d (image base %#x, %s)" % (pid, base, reason))
+
+    detached = stop_process(pid)
+    try:
+        with open("/proc/%d/mem" % pid, "r+b", 0) as fh:
+            verify_and_patch(fh, base, args.dry_run, detached)
+    finally:
+        resume(detached)
+
+    if args.dry_run:
+        log("dry run verified the live image; nothing written")
+    else:
+        log("patched; game resumed")
+    log("Watching for exit (Ctrl-C to stop watching)...")
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            log("game exited early -- check "
+                "~/.local/share/bedrock-on-linux/logs/crash.txt")
+            return
+        time.sleep(1)
+    log("game still running after 90 s -- patch appears to have held.")
+
+
+if __name__ == "__main__":
+    main()
