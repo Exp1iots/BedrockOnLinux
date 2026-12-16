@@ -64,6 +64,15 @@
 
 ### Fixed
 
+- **Minecraft Dungeons II starts (#415).** Its MicrosoftGame.config names
+  Dungeons.exe, a bootstrap at the package root whose whole job is to start
+  the game itself as a child process. The bootstrap started, but under Wine
+  the child it starts is validated on disk -- where it is ciphertext, so
+  CreateProcess answered 193 (ERROR_BAD_EXE_FORMAT) and the bootstrap exited
+  45. The launcher now starts Dungeons-WinGDK-Shipping.exe directly, through
+  the same decrypted-image map the bootstrap itself uses: exactly what
+  Minecraft Dungeons' own package asks for outright, naming the game under
+  Dungeons/Binaries/Win64 (#420).
 - **An imported folder is copied without what its links reach.** A link
   in it to the home folder copied all of it into the game, a link to its
   own folder went round until the path was too long, and a link to

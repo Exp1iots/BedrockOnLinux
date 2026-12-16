@@ -100,8 +100,20 @@ def selected_edition(settings=None):
 
 
 def game_executable(game_dir, edition_entry=None):
-    """The executable to start in ``game_dir``, or None when none is known."""
-    return xodus.game_executable(game_dir, edition_exe(edition_entry))
+    """The executable to start in ``game_dir``, or None when none is known.
+
+    A package whose MicrosoftGame.config names a bootstrap rather than the
+    game starts the shipping executable that bootstrap would have: the
+    bootstrap itself cannot start it here -- under Wine the child a process
+    CreateProcesses is validated on disk, where it is ciphertext, and never
+    reaches the decrypted-image map (xodus.shipping_executable, Minecraft
+    Dungeons II). The launch path alone asks this: the version list and the
+    build checks keep to the package's own word, and walk nothing.
+    """
+    exe = xodus.game_executable(game_dir, edition_exe(edition_entry))
+    if exe is None:
+        return None
+    return xodus.shipping_executable(game_dir, exe) or exe
 
 
 def version_dir(edition_id, version):

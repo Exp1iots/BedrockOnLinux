@@ -1,0 +1,39 @@
+diff --git a/bol/xodus.py b/bol/xodus.py
+index b727945..98f5a47 100644
+--- a/bol/xodus.py
++++ b/bol/xodus.py
+@@ -2990,6 +2990,34 @@ for name, value in WEBVIEW_ENV.items():
+         os.environ.pop(name, None)
+     else:
+         os.environ[name] = value
++
++# Debug aid (issue #501): with BOL_DUMP_DECRYPTED=1 in the environment, keep
++# a copy of every staged image under the launcher's logs folder. The loader
++# unlinks the staged file moments after the exec below, so this is the only
++# moment the plaintext exists anywhere to look at -- without it, an offset
++# like Dungeons-WinGDK-Shipping.exe+0x80d82da in a crash report stays only a
++# number. Placed after the WEBVIEW_ENV restore above so that $HOME is the
++# user's again, not the Xodus one the download's keyring lives under. Never
++# fatal, and never on by default.
++if os.environ.get("BOL_DUMP_DECRYPTED"):
++    try:
++        _dump_dir = os.path.join(os.path.expanduser("~"), ".local",
++                                 "share", "bedrock-on-linux", "logs",
++                                 "decrypted")
++        os.makedirs(_dump_dir, exist_ok=True)
++        for _mapped, _staged_path in staged.items():
++            _name = _mapped.replace("/", chr(92)).rsplit(chr(92), 1)[-1]
++            if not _name:
++                _name = "mapped-%d" % len(staged)
++            _out = os.path.join(_dump_dir, _name)
++            if not os.path.exists(_out):
++                shutil.copy2(_staged_path, _out)
++                print("bol: kept a decrypted copy of %s in %s"
++                      % (_name, _out), file=sys.stderr)
++    except OSError as _exc:
++        print("bol: could not keep a decrypted copy: %s" % _exc,
++              file=sys.stderr)
++
+ os.execvp(ARGV[0], ARGV + [nt_name] + GAME_ARGS)
+ '''
+ 

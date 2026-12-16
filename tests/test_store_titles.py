@@ -379,6 +379,51 @@ class DungeonsTwoTests(unittest.TestCase):
                          ["streaming", "9P5786PJB9RP", str(dest),
                           "-p", str(xodus._STREAMING_PARALLEL)])
 
+    def test_the_shipping_executable_is_started_not_the_bootstrap(self):
+        # Its MicrosoftGame.config names Dungeons.exe, a bootstrap at the
+        # package root. Under Wine the child the bootstrap starts is
+        # validated on disk, as ciphertext, and never reaches the
+        # decrypted-image map; the shipping executable is in that map too,
+        # so that is what the launcher starts.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_dungeons2(Path(tmp) / "current", exe="Dungeons.exe")
+            shipping = root / ("Dungeons/Binaries/WinGDK/"
+                               "Dungeons-WinGDK-Shipping.exe")
+            shipping.parent.mkdir(parents=True, exist_ok=True)
+            shipping.write_bytes(b"\x9c\x1f ciphertext")
+            self.assertEqual(games.game_executable(root, DUNGEONS2), shipping)
+
+    def test_a_build_that_names_the_game_itself_is_started_as_it_asks(self):
+        # Minecraft Dungeons' config names the game, under Dungeons/Binaries/
+        # Win64 (#420); no bootstrap runs and nothing is swapped for it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_dungeons(
+                Path(tmp) / "current",
+                exe="Dungeons/Binaries/Win64/Dungeons.exe")
+            self.assertEqual(
+                games.game_executable(root, DUNGEONS),
+                root / "Dungeons/Binaries/Win64/Dungeons.exe")
+
+    def test_listing_a_build_with_a_shipping_executable_walks_nothing(self):
+        # The version list runs at every window refresh, and finding the
+        # shipping executable walks the build's tree: launch alone does
+        # that (see game_executable), never the listing.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = _write_dungeons2(base / "dungeons2" / "current",
+                                    exe="Dungeons.exe")
+            shipping = root / ("Dungeons/Binaries/WinGDK/"
+                               "Dungeons-WinGDK-Shipping.exe")
+            shipping.parent.mkdir(parents=True, exist_ok=True)
+            shipping.write_bytes(b"\x9c\x1f ciphertext")
+            self.settings["game_dir"] = str(root)
+            with mock.patch.object(games, "GAMES", base), \
+                    mock.patch.object(Path, "rglob",
+                                      side_effect=AssertionError("tree walk")):
+                builds = games.installed_builds(with_size=False)
+            self.assertEqual([b["path"] for b in builds if b["in_use"]],
+                             [root])
+
     def test_a_refusal_names_dungeons_ii(self):
         with self.assertRaisesRegex(xodus.NotOwned,
                                     "own Minecraft Dungeons II"):

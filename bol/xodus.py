@@ -1517,6 +1517,52 @@ def game_root(dest, exe=BEDROCK_EXE):
     return None
 
 
+# The executable an Unreal Engine GDK title really runs, whatever its
+# MicrosoftGame.config names: <Game>-WinGDK-Shipping.exe, under
+# <Project>/Binaries/WinGDK/. Minecraft Dungeons II's config names
+# Dungeons.exe, a small bootstrap at the package root -- and the name alone
+# cannot say that, any more than it can tell Minecraft Dungeons' two
+# Dungeons.exe apart (#420).
+_SHIPPING_EXE = "*-WinGDK-Shipping.exe"
+
+
+def shipping_executable(game_dir, declared_exe):
+    """The shipping executable a bootstrap the package declares stands in
+    for, or None.
+
+    A GDK package can name a bootstrap in MicrosoftGame.config rather than
+    the game. On Windows that is fine: Gaming Services decrypts both, and
+    the bootstrap starts the shipping executable as its child. Under Wine
+    the bootstrap starts -- it is in the encrypted-image map (0007, 0008) --
+    but the child it starts is not: NtCreateUserProcess validates the file
+    on disk, which is ciphertext, so CreateProcess answers
+    ERROR_BAD_EXE_FORMAT (193) and the bootstrap exits 45 (Minecraft
+    Dungeons II). The shipping executable is in the map too, so the
+    launcher starts it directly, which is what Minecraft Dungeons' own
+    package asks for outright: its config names the game under
+    Dungeons/Binaries/Win64, and no bootstrap runs at all (#420).
+
+    Only a declared executable sitting in the game folder itself -- the
+    package root, where the manifest is -- is taken for a bootstrap; a
+    package that names the game itself, wherever it lives, is started as it
+    asks. Called on the launch path alone: it walks the build's tree, which
+    the version list and the build checks never do.
+    """
+    game_dir = Path(game_dir)
+    try:
+        if Path(declared_exe).parent != game_dir:
+            return None
+        found = [path for path in game_dir.rglob(_SHIPPING_EXE)
+                 if path.is_file()]
+    except OSError:
+        return None
+    # Deepest first, so two shipping executables (a Win64 and a WinGDK
+    # build of the game, say) are told apart by the package's own layout
+    # rather than by the order the directory listing happened to give.
+    return max(found, key=lambda path: (len(path.parts), str(path)),
+               default=None)
+
+
 def game_executable(game_dir, exe=BEDROCK_EXE):
     """The executable to start in a build folder (``exe`` as for game_root)."""
     game_dir = Path(game_dir)
@@ -2944,6 +2990,34 @@ for name, value in WEBVIEW_ENV.items():
         os.environ.pop(name, None)
     else:
         os.environ[name] = value
+
+# Debug aid (issue #501): with BOL_DUMP_DECRYPTED=1 in the environment, keep
+# a copy of every staged image under the launcher's logs folder. The loader
+# unlinks the staged file moments after the exec below, so this is the only
+# moment the plaintext exists anywhere to look at -- without it, an offset
+# like Dungeons-WinGDK-Shipping.exe+0x80d82da in a crash report stays only a
+# number. Placed after the WEBVIEW_ENV restore above so that $HOME is the
+# user's again, not the Xodus one the download's keyring lives under. Never
+# fatal, and never on by default.
+if os.environ.get("BOL_DUMP_DECRYPTED"):
+    try:
+        _dump_dir = os.path.join(os.path.expanduser("~"), ".local",
+                                 "share", "bedrock-on-linux", "logs",
+                                 "decrypted")
+        os.makedirs(_dump_dir, exist_ok=True)
+        for _mapped, _staged_path in staged.items():
+            _name = _mapped.replace("/", chr(92)).rsplit(chr(92), 1)[-1]
+            if not _name:
+                _name = "mapped-%d" % len(staged)
+            _out = os.path.join(_dump_dir, _name)
+            if not os.path.exists(_out):
+                shutil.copy2(_staged_path, _out)
+                print("bol: kept a decrypted copy of %s in %s"
+                      % (_name, _out), file=sys.stderr)
+    except OSError as _exc:
+        print("bol: could not keep a decrypted copy: %s" % _exc,
+              file=sys.stderr)
+
 os.execvp(ARGV[0], ARGV + [nt_name] + GAME_ARGS)
 '''
 

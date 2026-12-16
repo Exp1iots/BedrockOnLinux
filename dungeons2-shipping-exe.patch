@@ -1,0 +1,160 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a9b00cb..38ebf71 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -64,6 +64,15 @@
+ 
+ ### Fixed
+ 
++- **Minecraft Dungeons II starts (#415).** Its MicrosoftGame.config names
++  Dungeons.exe, a bootstrap at the package root whose whole job is to start
++  the game itself as a child process. The bootstrap started, but under Wine
++  the child it starts is validated on disk -- where it is ciphertext, so
++  CreateProcess answered 193 (ERROR_BAD_EXE_FORMAT) and the bootstrap exited
++  45. The launcher now starts Dungeons-WinGDK-Shipping.exe directly, through
++  the same decrypted-image map the bootstrap itself uses: exactly what
++  Minecraft Dungeons' own package asks for outright, naming the game under
++  Dungeons/Binaries/Win64 (#420).
+ - **An imported folder is copied without what its links reach.** A link
+   in it to the home folder copied all of it into the game, a link to its
+   own folder went round until the path was too long, and a link to
+diff --git a/bol/games.py b/bol/games.py
+index 8b8a97e..c25bc89 100644
+--- a/bol/games.py
++++ b/bol/games.py
+@@ -100,8 +100,20 @@ def selected_edition(settings=None):
+ 
+ 
+ def game_executable(game_dir, edition_entry=None):
+-    """The executable to start in ``game_dir``, or None when none is known."""
+-    return xodus.game_executable(game_dir, edition_exe(edition_entry))
++    """The executable to start in ``game_dir``, or None when none is known.
++
++    A package whose MicrosoftGame.config names a bootstrap rather than the
++    game starts the shipping executable that bootstrap would have: the
++    bootstrap itself cannot start it here -- under Wine the child a process
++    CreateProcesses is validated on disk, where it is ciphertext, and never
++    reaches the decrypted-image map (xodus.shipping_executable, Minecraft
++    Dungeons II). The launch path alone asks this: the version list and the
++    build checks keep to the package's own word, and walk nothing.
++    """
++    exe = xodus.game_executable(game_dir, edition_exe(edition_entry))
++    if exe is None:
++        return None
++    return xodus.shipping_executable(game_dir, exe) or exe
+ 
+ 
+ def version_dir(edition_id, version):
+diff --git a/bol/xodus.py b/bol/xodus.py
+index a2ea95a..b727945 100644
+--- a/bol/xodus.py
++++ b/bol/xodus.py
+@@ -1517,6 +1517,52 @@ def game_root(dest, exe=BEDROCK_EXE):
+     return None
+ 
+ 
++# The executable an Unreal Engine GDK title really runs, whatever its
++# MicrosoftGame.config names: <Game>-WinGDK-Shipping.exe, under
++# <Project>/Binaries/WinGDK/. Minecraft Dungeons II's config names
++# Dungeons.exe, a small bootstrap at the package root -- and the name alone
++# cannot say that, any more than it can tell Minecraft Dungeons' two
++# Dungeons.exe apart (#420).
++_SHIPPING_EXE = "*-WinGDK-Shipping.exe"
++
++
++def shipping_executable(game_dir, declared_exe):
++    """The shipping executable a bootstrap the package declares stands in
++    for, or None.
++
++    A GDK package can name a bootstrap in MicrosoftGame.config rather than
++    the game. On Windows that is fine: Gaming Services decrypts both, and
++    the bootstrap starts the shipping executable as its child. Under Wine
++    the bootstrap starts -- it is in the encrypted-image map (0007, 0008) --
++    but the child it starts is not: NtCreateUserProcess validates the file
++    on disk, which is ciphertext, so CreateProcess answers
++    ERROR_BAD_EXE_FORMAT (193) and the bootstrap exits 45 (Minecraft
++    Dungeons II). The shipping executable is in the map too, so the
++    launcher starts it directly, which is what Minecraft Dungeons' own
++    package asks for outright: its config names the game under
++    Dungeons/Binaries/Win64, and no bootstrap runs at all (#420).
++
++    Only a declared executable sitting in the game folder itself -- the
++    package root, where the manifest is -- is taken for a bootstrap; a
++    package that names the game itself, wherever it lives, is started as it
++    asks. Called on the launch path alone: it walks the build's tree, which
++    the version list and the build checks never do.
++    """
++    game_dir = Path(game_dir)
++    try:
++        if Path(declared_exe).parent != game_dir:
++            return None
++        found = [path for path in game_dir.rglob(_SHIPPING_EXE)
++                 if path.is_file()]
++    except OSError:
++        return None
++    # Deepest first, so two shipping executables (a Win64 and a WinGDK
++    # build of the game, say) are told apart by the package's own layout
++    # rather than by the order the directory listing happened to give.
++    return max(found, key=lambda path: (len(path.parts), str(path)),
++               default=None)
++
++
+ def game_executable(game_dir, exe=BEDROCK_EXE):
+     """The executable to start in a build folder (``exe`` as for game_root)."""
+     game_dir = Path(game_dir)
+diff --git a/tests/test_store_titles.py b/tests/test_store_titles.py
+index 80bd3ff..7b71e92 100644
+--- a/tests/test_store_titles.py
++++ b/tests/test_store_titles.py
+@@ -379,6 +379,51 @@ class DungeonsTwoTests(unittest.TestCase):
+                          ["streaming", "9P5786PJB9RP", str(dest),
+                           "-p", str(xodus._STREAMING_PARALLEL)])
+ 
++    def test_the_shipping_executable_is_started_not_the_bootstrap(self):
++        # Its MicrosoftGame.config names Dungeons.exe, a bootstrap at the
++        # package root. Under Wine the child the bootstrap starts is
++        # validated on disk, as ciphertext, and never reaches the
++        # decrypted-image map; the shipping executable is in that map too,
++        # so that is what the launcher starts.
++        with tempfile.TemporaryDirectory() as tmp:
++            root = _write_dungeons2(Path(tmp) / "current", exe="Dungeons.exe")
++            shipping = root / ("Dungeons/Binaries/WinGDK/"
++                               "Dungeons-WinGDK-Shipping.exe")
++            shipping.parent.mkdir(parents=True, exist_ok=True)
++            shipping.write_bytes(b"\x9c\x1f ciphertext")
++            self.assertEqual(games.game_executable(root, DUNGEONS2), shipping)
++
++    def test_a_build_that_names_the_game_itself_is_started_as_it_asks(self):
++        # Minecraft Dungeons' config names the game, under Dungeons/Binaries/
++        # Win64 (#420); no bootstrap runs and nothing is swapped for it.
++        with tempfile.TemporaryDirectory() as tmp:
++            root = _write_dungeons(
++                Path(tmp) / "current",
++                exe="Dungeons/Binaries/Win64/Dungeons.exe")
++            self.assertEqual(
++                games.game_executable(root, DUNGEONS),
++                root / "Dungeons/Binaries/Win64/Dungeons.exe")
++
++    def test_listing_a_build_with_a_shipping_executable_walks_nothing(self):
++        # The version list runs at every window refresh, and finding the
++        # shipping executable walks the build's tree: launch alone does
++        # that (see game_executable), never the listing.
++        with tempfile.TemporaryDirectory() as tmp:
++            base = Path(tmp)
++            root = _write_dungeons2(base / "dungeons2" / "current",
++                                    exe="Dungeons.exe")
++            shipping = root / ("Dungeons/Binaries/WinGDK/"
++                               "Dungeons-WinGDK-Shipping.exe")
++            shipping.parent.mkdir(parents=True, exist_ok=True)
++            shipping.write_bytes(b"\x9c\x1f ciphertext")
++            self.settings["game_dir"] = str(root)
++            with mock.patch.object(games, "GAMES", base), \
++                    mock.patch.object(Path, "rglob",
++                                      side_effect=AssertionError("tree walk")):
++                builds = games.installed_builds(with_size=False)
++            self.assertEqual([b["path"] for b in builds if b["in_use"]],
++                             [root])
++
+     def test_a_refusal_names_dungeons_ii(self):
+         with self.assertRaisesRegex(xodus.NotOwned,
+                                     "own Minecraft Dungeons II"):
