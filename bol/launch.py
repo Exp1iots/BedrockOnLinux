@@ -1183,11 +1183,17 @@ def _configure_runtime_compat(env, settings, backend, host_wayland,
              "PROTON_USE_WINED3D=0 in Settings ▸ Advanced ▸ Custom "
              "environment variables.")
 
-    if diagnostics:
+    user_winedebug = os.environ.get("WINEDEBUG")
+    if user_winedebug:
+        # Debugging override: an explicitly exported WINEDEBUG wins over the
+        # launcher's channel selection (used by d2_combo diagnostics runs).
+        env["WINEDEBUG"] = user_winedebug
+    elif diagnostics:
         env["PROTON_LOG"] = "1"
         env["PROTON_LOG_DIR"] = str(LOGS)
-        # These hot polling channels can starve the game with synchronous trace
-        # output; keep their warnings and errors without enabling trace.
+        # These hot polling channels can starve the game with synchronous
+        # trace output; keep their warnings and errors without enabling
+        # trace.
         env["WINEDEBUG"] = (
             "+gdkc,trace-gdkc,+xgameruntime,"
             "trace-xgameruntime,fixme-all," + _RENDERED_ON_CHANNEL

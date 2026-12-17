@@ -297,6 +297,133 @@ def widen_teb_stacks(fh, pid):
     return fixed
 
 
+def find_tebs(fh, pid):
+    """Return TEB addresses (located by the StackBase/StackLimit pair).
+
+    Works both before and after widen_teb_stacks (which raises StackBase by
+    D2_WIDEN_SIZE): probe both the original and the widened base.
+    """
+    widen = int(os.environ.get("D2_WIDEN_SIZE", "0x10000"), 0)
+    regions = []
+    for line in _maps(pid).splitlines():
+        parts = line.split(" ", 3)
+        rng, perms = parts[0], parts[1]
+        if "rw" not in perms:
+            continue
+        lo, hi = (int(x, 16) for x in rng.split("-"))
+        regions.append((lo, hi))
+    tebs = set()
+    for slo, shi in regions:
+        ssize = shi - slo
+        if ssize < (1 << 20) or ssize > (64 << 20):
+            continue
+        for delta in (0, widen):
+            needle = struct.pack("<QQ", shi + delta, slo)
+            for rlo, rhi in regions:
+                if rhi - rlo > (8 << 20):
+                    continue
+                try:
+                    data = read_mem(fh, rlo, rhi - rlo)
+                except (OSError, RuntimeError):
+                    continue
+                off = data.find(needle)
+                while off != -1:
+                    if off % 8 == 0:
+                        tebs.add(rlo + off)
+                    off = data.find(needle, off + 8)
+    return sorted(tebs)
+
+
+def _ntdll_symbols():
+    """{addr: name} for the unix ntdll.so of the active Proton."""
+    so = None
+    for cand in (
+        os.path.expanduser("~/.local/share/bedrock-on-linux/proton/"
+                           "GDK-Proton-xuser/files/lib/wine/x86_64-unix/"
+                           "ntdll.so"),
+    ):
+        if os.path.exists(cand):
+            so = cand
+            break
+    if not so:
+        return {}
+    try:
+        out = subprocess.run(["nm", "-D", "--defined-only", so],
+                             capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return {}
+    syms = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].strip():
+            try:
+                syms[int(parts[0], 16)] = parts[2].split("@@")[0]
+            except ValueError:
+                pass
+    return syms
+
+
+def ressn_snapshot(fh, pid):
+    """Dump KUSD version fields and Wine's syscall dispatch table layout.
+
+    Background: Wine's SSN numbering diverges from Windows 10's at SSN 7
+    (Wine puts NtDeviceIoControlFile at 7, Windows has NtWriteFile there),
+    so every game gadget syscall with SSN >= 7 dispatches to the wrong Wine
+    function. This snapshot reads the per-thread table (TEB+0x370) so we can
+    remap it to Windows numbering.
+    """
+    syms = _ntdll_symbols()
+    base = 0
+    for line in _maps(pid).splitlines():
+        if "x86_64-unix/ntdll.so" in line and "r" in line.split()[1]:
+            base = int(line.split("-", 1)[0], 16)
+            break
+    log("ntdll.so base %#x (%d symbols)" % (base, len(syms)))
+
+    kusd = read_mem(fh, 0x7ffe0000, 0x400)
+    vals = struct.unpack_from("<10I", kusd, 0x260)
+    log("KUSD+0x260 NtBuildNumber=%d 0x264 ProductType=%d 0x26c NativeArch=%d "
+        "0x270 NtMajor=%d 0x274 NtMinor=%d" % vals[:5])
+    log("KUSD+0x308 gate flag=%#x" % struct.unpack_from("<I", kusd, 0x308)[0])
+    try:
+        gate = struct.unpack("<Q", read_mem(fh, 0x7ffe1000, 8))[0]
+        log("gate ptr [0x7ffe1000]=%#x" % gate)
+    except OSError as exc:
+        log("gate ptr unreadable: %s" % exc)
+
+    tebs = find_tebs(fh, pid)
+    log("TEBs (%d): %s" % (len(tebs), " ".join(hex(t) for t in tebs[:8])))
+    seen_tables = set()
+    for t in tebs:
+        # find_tebs returns the address of the StackBase field (TEB+0x8).
+        teb = t - 8
+        try:
+            p = struct.unpack("<Q", read_mem(fh, teb + 0x370, 8))[0]
+        except OSError:
+            continue
+        if p in seen_tables or not p:
+            continue
+        seen_tables.add(p)
+        hdr = struct.unpack("<4Q", read_mem(fh, p, 32))
+        log("table %#x (TEB %#x): [+0]=%#x [+8]=%#x [+0x10]=%#x [+0x18]=%#x"
+            % ((p, teb) + hdr))
+        fn_arr, limit, argc_arr = hdr[0], hdr[2], hdr[3]
+        n = min(limit, 800)
+        try:
+            fns = struct.unpack("<%dQ" % n, read_mem(fh, fn_arr, 8 * n))
+        except (OSError, RuntimeError) as exc:
+            log("  fn array unreadable: %s" % exc)
+            continue
+        names = [(fns[i] - base, syms.get(fns[i] - base, "?"))
+                 if base else (0, "?") for i in range(n)]
+        sample = " ".join("%d=%s" % (i, names[i][1]) for i in range(min(20, n)))
+        log("  SSN->fn (first 20): %s" % sample)
+        argc = read_mem(fh, argc_arr, n) if argc_arr else b""
+        log("  argc bytes (first 40): %s"
+            % " ".join(str(argc[i]) for i in range(min(40, len(argc)))))
+    return seen_tables
+
+
 def _find_syscall_gadget(fh, pid):
     """Return a tracee address holding a `syscall` (0f 05) instruction."""
     for line in _maps(pid).splitlines():
