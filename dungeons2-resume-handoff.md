@@ -148,8 +148,7 @@ Next steps, in order:
    the game EVER writes the pointer; if never, breakpoint the static
    gadgets (exec BP at 0x1480CA6E4) and log which gadget calls happen
    before the check runs.
-2. **Sample the spin state** (`/tmp/d2rip.py`, `/tmp/d2regs.py` from this
-   session): earlier sample showed a frozen RIP inside Wine's
+2. **Sample the spin state** (`d2rip.py`, `d2regs.py` at the repo root; earlier sample showed a frozen RIP inside Wine's
    NtQueryInformationProcess with r15 = ~(game address) — i.e. a mangled
    gadget dance. If the spin shows the same under VC2, the dance state at
    the probe-resume path may need the `xchg [rsp],r15` tail preserved
@@ -185,7 +184,41 @@ executes, even though every write was verified to stick at write time.
 5. The game never loads xgameruntime under BOL (no `C:\xgr.log` ever) — the
    community Steam/Proton fix (mahirsn/Dungeons2_linux_fix) cannot help this
    GDK build on its own; the crash wall precedes it. DLL backups are in
-   `/tmp/xgr-{game,sys32,root}.dll.bak` if wanted again.
+   `~/.local/share/bedrock-on-linux/backups/xgr/` (the /tmp copies die on
+   reboot).
+
+## SESSION 4 — start here (after the Blockintosh comparison)
+
+Committed and pushed through 40ef9cd on `fix/dungeons2-shipping-exe`.
+The user rebooted into their Hackintosh to test Dungeons II under
+**Blockintosh** (a Bedrock Launcher for macOS based on BedrockOnLinux).
+First task of the new session: compare their handling with ours.
+
+When comparing Blockintosh, look specifically for:
+
+1. How they route the protection's raw `syscall` instructions (Wine's
+   syscall gate at 0x7ffe1000, a kernel/ntdll patch, or something else) —
+   our root cause: raw NT SSNs hit the Linux kernel.
+2. How they deal with the upward stack-growth probe past TEB StackBase
+   (the intentional AV + handler mechanism; we get it dispatched via TEB
+   widening and accepted via the VC2 gadget's original `not [rsp]` fault).
+3. Whether they ship/restore `xgameruntime.dll` next to the exe (its
+   presence in the game dir is REQUIRED for our runs to progress at all).
+4. Any Wine-side patches they carry (call_seh_handlers frame check
+   relaxation would be the clean fix for the probe dispatch).
+5. Their launch env vars / prefix tweaks that differ from BOL's
+   (xgameruntime loading, GDK bits, wow64 settings).
+
+Then continue with the "Current best config and the remaining blocker"
+section above: the dispatch table at 0x14ae76fe0 is never built after the
+probe phase passes; the config to resume from is
+
+```
+D2_VC=1 D2_IMM_CALL=1 D2_FIX_TEB=1 D2_NODIAG=1 python3 d2_combo.py
+```
+
+with xgameruntime.dll present in Binaries/WinGDK/ (restored and also
+backed up under ~/.local/share/bedrock-on-linux/backups/xgr/).
 
 ## Environment notes
 
@@ -198,7 +231,12 @@ executes, even though every write was verified to stick at write time.
 - Leftover hung game processes can be cleared with `pkill -f Dungeons`
   (bracket a char class so the pkill does not match its own command line;
   killing by `pgrep | grep -v $$` PID list is safer).
-- Session-3 diagnostic helpers in /tmp: `d2rip.py`/`d2regs.py` (ptrace
-  RIP/register sampler).
+- Session-3 ptrace samplers are committed at the repo root: `d2rip.py` /
+  `d2regs.py` (RIP / full-register sampler, run as the game's ptrace
+  ancestor or root). More diagnostics live in
+  `~/.local/share/bedrock-on-linux/logs/d2-tools/` (Wine 10
+  dispatch_exception source, VEH/TEB/gate pollers). All /tmp artifacts were
+  persisted before the reboot: xgameruntime backups in
+  `~/.local/share/bedrock-on-linux/backups/xgr/`.
 - Pre-existing unrelated test failure: `tests/test_store_titles.py:676`.
 - Do not commit or push without the user's approval.
