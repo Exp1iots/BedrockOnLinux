@@ -1,12 +1,102 @@
 # CLI Agent Handoff: Dungeons II syscall-gate work — resume point
 
+> **SESSION 5 UPDATE (2026-12-18): read `dungeons2-session5-handoff.md` first.**
+> It supersedes the analysis below: the game DIES ~15-90s in (the "poll loop"
+> was a death loop on a NULL gate pointer [0x14ae76fe0]; older "stuck state"
+> data was read from dead processes). lpcemu.c hook-gate + lsass spawn fixes
+> are committed.
+
 Read `dungeons2-cli-handoff.md` first for background (environment, original
 crash, evidence). This file covers only the work done after that handoff.
-State as of 2026-12-17, branch `fix/dungeons2-shipping-exe`, commit `f24d069`
-pushed to GitHub. Nothing else is committed; leave it that way without the
-user's approval.
+State as of 2026-12-17 (late), branch `fix/dungeons2-shipping-exe`, commit
+`f24d069` pushed to GitHub. Nothing else is committed; leave it that way
+without the user's approval.
 
-## Root cause (confirmed, do not re-derive)
+## SESSION 4 RESULT (2026-12-17, latest — read this first)
+
+**Progress:** the ACP fixme spin is BROKEN and reproducible.
+`D2_VC=1 D2_IMM_CALL=1 D2_FIX_TEB=1 D2_NODIAG=1 D2_NOWATCH=1 D2_NT_ACP=C0000008
+bash d2_retry_launch.sh` (retry-until-ptr=0, ~1-3 attempts) launches the game
+patched; `ntstub` byte-patches ntdll fn[2] (ACP) to `mov eax,0xC0000008; ret`.
+Result: zero `NtAcceptConnectPort` fixme spam; the game leaves the spin.
+
+**New blocker (fully diagnosed):** the game then enters a poll loop —
+~11k wineserver calls/s, all `get_handle_fd(handle=fffffff0)` → INVALID_HANDLE
+(verify with `WINEDEBUG=+server`), one thread at ~58% CPU, no window, runs
+for hours. The chain:
+
+1. Game calls **NtCreatePort** (legacy LPC) through its gate. Wine's
+   NtCreatePort (ntdll.so+0x53ef0, this GE-Proton10-32 build) is a pure stub:
+   `mov $0xc0000002,%eax; ret` — no fixme, no server call. Port creation
+   fails; the game's port-handle out-variable keeps its initial value
+   `0xfffffff0`.
+2. Because NtCreatePort failed, the protection's VM goes off-script: the
+   prelude that sets EAX=SSN never runs, EAX stays 0xC0000002 → masked SSN 2
+   → NtAcceptConnectPort spin (the original symptom).
+3. With ACP patched to fail fast, the game's poll loop surfaces: ACP (fast
+   fail, invisible) + `NtWaitForSingleObject(0xfffffff0, timeout=0)`-style
+   wait → the get_handle_fd flood.
+4. Wine implements NO legacy LPC at all (NtCreatePort/NtListenPort/
+   NtAcceptConnectPort/NtReplyWaitReceivePort/NtConnectPort all stubs
+   returning 0xC0000002) and no ALPC (no NtAlpc* exports anywhere in the
+   build). The game waits for a helper process, name compared against the
+   UTF-16 literal "lass.exe" (built byte-by-byte at RVA 0x80ae5c1-0x80ae601;
+   exact-match scan over Process32 snapshot, PID stored at 0x14b319ac8).
+   A dummy `lass.exe` in the prefix did NOT satisfy it (scan compares at
+   entry+0x2c in the game's custom struct layout, likely mismatching Wine's
+   real PROCESSENTRY32W; and the LPC wait would still block).
+
+**Decision needed (ask the user):**
+- (a) implement minimal legacy LPC in Wine (ntdll + wineserver) — the "real"
+  fix, a substantial project;
+- (b) keep iterating game-binary patches to bypass the LPC handshake
+  (unknown depth; the game's poll loop is obfuscated, no static callers of
+  the gadget);
+- (c) stop here / different approach (e.g. Win32 Steam build of the game).
+
+**Porting to Blockintosh:** user wants this after a fix. Blockintosh fails
+the same way (user confirmed); it presumably uses a similar Wine build, so
+the LPC gap will hit there too.
+
+**CRITICAL methodology change: do NOT ptrace the live game once it reaches
+the poll loop.** The protection uses exception-based anti-debug: gdb /
+single-stepping / (likely) PTRACE_SYSCALL kill the game within ~a minute
+with `err:seh:call_seh_handlers invalid frame 00007FFFFE0FF728` →
+`NtRaiseException ... unable to dispatch exception` → process death.
+SAFE: `ps`/`/proc/<pid>/stat|io|syscall|maps|fd|mem` (read-only /proc/mem
+reads of stack + globals worked great), `wmctrl`. Plain ATTACH/GETREGS/
+DETACH sampling also survived but stop using it if possible.
+
+**Useful /proc tricks (no ptrace):**
+- `/proc/<pid>/syscall` — "nr arg0..arg5 sp pc" when blocked in a syscall;
+  poll it to catch the loop (`0 0x6 0x... 0x40 ...` = read(pipe fd, buf, 64)).
+- read stack via /proc/mem at sp → game return addresses (rva = v - 0x140000000):
+  found 0x80ca6e8 (gadget call site) live.
+- game globals readable: helper PID at base+0xb319ac8, gate entry
+  [base+0xae76fe0], RNG seed base+0xb319c00, state machine
+  base+0xae74400/0xae74404.
+
+**Tool changes this session (uncommitted):**
+- `d2_ntstub.py` — SIP gate now handles class 8 too (`D2_NT_SIP8`, default
+  C0000005); layout: test edx,edx / jne / mov eax,s0 / ret / cmp edx,8 / jne
+  (rel8 0x06 → relocated prologue!) / mov eax,s8 / ret / orig[0:0x17] /
+  `jmp [rip]` → orig+0x17. NOTE: D2_NT_SIP must be SET for the SIP patch to
+  run at patch time (d2_combo only calls patch_sip when D2_NT_SIP non-empty).
+- `d2_combo.py` — ntstub hook now passes D2_NT_SIP8.
+- `d2_retry_launch.sh` — rewritten for the current env (no trace+virtual, no
+  D2_STUB_SIP, WINEDEBUG="fixme+err" overridable, log prefix arg). The old
+  version on disk was the SIP-era one (would set D2_STUB_SIP + trace+virtual
+  and write /tmp/d2_sip_runR*.log) — do not resurrect it.
+- `d2_stub_ok.py` (table-pointer redirect) is CONFIRMED BYPASSED by the
+  game's gate path; byte-patching the fn[] TARGETS is what works.
+
+**Launch/cleanup:** `d2_retry_launch.sh` cleans up wine/umu/bwrap + stale
+`bedrock-on-linux play` wrappers + /dev/shm/wine-*-fsync + minecraft.log*
+between attempts. CAUTION: `pkill -9 -f 'd2_retry...'` kills your own bash
+(-f matches the shell's own cmdline) — use the bracket trick. Delete
+minecraft.log before runs; with WINEDEBUG=+server it grew 3.6 GB in ~5 min.
+
+## Earlier root cause (superseded by Session 4, kept for context)
 
 The game's protection layer executes raw `syscall` instructions (NT syscall
 numbers). Under Wine these hit the Linux kernel: `NtAllocateVirtualMemory`
