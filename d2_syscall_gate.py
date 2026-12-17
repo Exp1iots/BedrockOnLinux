@@ -49,6 +49,14 @@ GATE_STUB = (bytes.fromhex("ff14250010fe7f") + b"\x49\xf7\xd7" + b"\xc3")
 assert len(GATE_STUB) == 11
 GATE_CALL = bytes.fromhex("ff14250010fe7f") + b"\xc3"
 assert len(GATE_CALL) == 8
+# For the dynamic gadget (copied from the movabs immediate) the right
+# replacement is a TAIL-CALL of the dispatcher: the original code is
+# "syscall; xchg [rsp],r15; ret", i.e. run the syscall and return to the
+# parked value on the stack.  "jmp [0x7ffe1000]" does exactly that: the
+# dispatcher returns with its own `ret`, popping the parked value.
+# ("call [gate]; ret" would land on the page's table data instead.)
+GATE_JMP = bytes.fromhex("ff14250010fe7f") + b"\x90"
+assert len(GATE_JMP) == 8
 
 # not [rsp]; xchg [rsp],r15; syscall; not r15; xchg [rsp],r15; ret
 OLD_STATIC = bytes.fromhex("48f714244c873c240f0549f7d74c873c24c3")
@@ -57,13 +65,40 @@ STATIC_SITES = (0x80CA6E4, 0x80CA7C2, 0x80CA835)
 OLD_STATIC_SHORT = bytes.fromhex("48f714244c873c240f05")
 VARIANT_SITE = 0x80CA8AB
 
+# V-B static gadget: keep the original "not [rsp]; xchg [rsp],r15" prefix
+# (stack-top call sites fault on the ORIGINAL `not [rsp]` instruction,
+# which the game's handler is far more likely to accept than bytes we
+# injected) and emulate the syscall inline.  No cave needed.
+VB_STATIC = (OLD_STATIC[:8] + GATE_CALL + b"\x90" * 2)
+assert len(VB_STATIC) == len(OLD_STATIC)
+
+# V-C static gadget: keep the original "not [rsp]" as the FIRST instruction
+# (the stack-growth probe must fault on the original instruction bytes for
+# the game's handler to accept it), immediately undo it with a second
+# not (normal-path exit state then matches v1's proven-good behaviour:
+# [rsp] holds the caller's return, r15 untouched), then a bare gate call.
+VC_STATIC = (OLD_STATIC[:4] + OLD_STATIC[:4] + GATE_CALL + b"\x90" * 2)
+assert len(VC_STATIC) == len(OLD_STATIC)
+
 # movabs rcx, <syscall;xchg [rsp],r15;ret;nop gadget>
 OLD_IMM = bytes.fromhex("48b90f054c873c24c390")
 IMM_SITE = 0x80AE524
 
 # cmp r10,0x97e7 -- integrity check on the dynamic gadget's high word
 OLD_CMP = bytes.fromhex("4981fae7970000")
-NEW_CMP = bytes.fromhex("4981fa7fd70000")  # 0xc37f | 0x1725 == 0xd77f
+
+
+def _new_cmp(imm_bytes):
+    """The integrity check computes (table[0] >> 48 | 0x1725) and compares
+    against the constant we patch in.  table[0]'s high word is bytes 6..7
+    of the immediate we plant, so the constant depends on the imm mode."""
+    word = int.from_bytes(imm_bytes[6:8], "little")
+    return bytes.fromhex("4981fa") + struct.pack(
+        "<I", (word | 0x1725) & 0xFFFFFFFF)
+
+
+NEW_CMP_CALL = _new_cmp(GATE_CALL)   # 4981fa 7fd7 -> 0xd77f (call form)
+NEW_CMP_JMP = _new_cmp(GATE_JMP)     # 4981fa 7a97 -> 0x977a (jmp form)
 
 # dispatch trampolines: xchg [rsp],r15; jmp [rip+rel32] -> 0x14ae76fe0.
 # The trampoline parks the return address in r15; our gadget returns through
@@ -76,7 +111,18 @@ DYNAMIC_TABLE_RVA = 0xAE76FE0
 
 PTRACE_ATTACH = 16
 PTRACE_DETACH = 17
+PTRACE_GETREGS = 12
+PTRACE_SETREGS = 13
+PTRACE_SINGLESTEP = 9
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+
+class user_regs_struct(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_ulonglong) for n in (
+        "r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "r10", "r9", "r8",
+        "rax", "rcx", "rdx", "rsi", "rdi", "orig_rax", "rip", "cs",
+        "eflags", "rsp", "ss", "fs_base", "gs_base", "ds", "es", "fs",
+        "gs")]
 
 
 def log(msg):
@@ -238,7 +284,8 @@ def widen_teb_stacks(fh, pid):
             off = data.find(needle)
             while off != -1 and off % 8 == 0:
                 addr = rlo + off
-                new_base = shi + 0x10000
+                new_base = shi + int(
+                    os.environ.get("D2_WIDEN_SIZE", "0x10000"), 0)
                 write_mem(fh, addr, struct.pack("<Q", new_base))
                 check = struct.unpack("<Q", read_mem(fh, addr, 8))[0]
                 if check == new_base:
@@ -250,13 +297,150 @@ def widen_teb_stacks(fh, pid):
     return fixed
 
 
+def _find_syscall_gadget(fh, pid):
+    """Return a tracee address holding a `syscall` (0f 05) instruction."""
+    for line in _maps(pid).splitlines():
+        parts = line.split(" ", 2)
+        rng, perms = parts[0], parts[1]
+        if "x" not in perms:
+            continue
+        lo, hi = (int(x, 16) for x in rng.split("-"))
+        if hi - lo > 0x800000:
+            continue
+        try:
+            data = read_mem(fh, lo, hi - lo)
+        except (OSError, RuntimeError):
+            continue
+        off = data.find(b"\x0f\x05")
+        if off != -1:
+            return lo + off
+    return None
+
+
+def _inject_mprotect(fh, pid, sc_addr, addr, length):
+    """Run mprotect(addr, length, PROT_READ|PROT_WRITE) inside the tracee."""
+    tid = pid
+    regs = user_regs_struct()
+    if libc.ptrace(PTRACE_GETREGS, tid, 0, ctypes.byref(regs)) != 0:
+        log("mprotect: GETREGS failed: %s" % os.strerror(ctypes.get_errno()))
+        return False
+    # consume the pending PTRACE_ATTACH stop so the later waitpid sees our
+    # singlestep trap and not a stale SIGSTOP
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        try:
+            wpid, status = os.waitpid(tid, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if wpid == tid:
+            break
+        time.sleep(0.01)
+    saved = user_regs_struct.from_buffer_copy(regs)
+    regs.rip = sc_addr
+    regs.rax = 10  # __NR_mprotect
+    regs.rdi = addr
+    regs.rsi = length
+    regs.rdx = 3  # PROT_READ | PROT_WRITE
+    if libc.ptrace(PTRACE_SETREGS, tid, 0, ctypes.byref(regs)) != 0:
+        log("mprotect: SETREGS failed: %s" % os.strerror(ctypes.get_errno()))
+        return False
+    rc = libc.ptrace(PTRACE_SINGLESTEP, tid, 0, 0)
+    if rc != 0:
+        log("mprotect: SINGLESTEP failed: %s" % os.strerror(ctypes.get_errno()))
+        libc.ptrace(PTRACE_SETREGS, tid, 0, ctypes.byref(saved))
+        return False
+    rax = None
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            wpid, status = os.waitpid(tid, 0)
+        except (ChildProcessError, OSError):
+            break
+        if wpid == tid:
+            out = user_regs_struct()
+            if libc.ptrace(PTRACE_GETREGS, tid, 0, ctypes.byref(out)) == 0:
+                rax = out.rax
+            break
+    libc.ptrace(PTRACE_SETREGS, tid, 0, ctypes.byref(saved))
+    if rax is None:
+        log("mprotect %#x: no stop after SINGLESTEP" % addr)
+        return False
+    if rax != 0:
+        log("mprotect %#x failed inside tracee: rax=%#x" % (addr, rax))
+        return False
+    return True
+
+
+def mprotect_above_stacks(fh, pid):
+    """Make the page directly above each thread stack writable.
+
+    In this engine the page above the PE thread stacks is the read-only
+    apisetschema.dll mapping. The game's protected code runs with rsp at
+    the very top of its stack and touches [rsp] one slot ABOVE the recorded
+    StackBase; on Windows that memory is writable, here it is apisetschema
+    mapped r--p, so the access faults and the game dies in its exception
+    path. Flip those pages to rw via a ptrace-injected mprotect so the
+    access simply succeeds and no exception happens at all.
+    """
+    regs = []
+    for line in _maps(pid).splitlines():
+        parts = line.split(" ", 2)
+        rng, perms = parts[0], parts[1]
+        lo, hi = (int(x, 16) for x in rng.split("-"))
+        regs.append((lo, hi, perms))
+    targets = set()
+    for lo, hi, perms in regs:
+        if "rw" not in perms or not (1 << 20) <= hi - lo <= (64 << 20):
+            continue
+        for alo, ahi, aperms in regs:
+            if alo == hi and "r" in aperms and "w" not in aperms:
+                # the game's protected code grows its stack UPWARD past the
+                # recorded top, one page at a time (each probe faults on
+                # Windows and the exception handler commits the page) --
+                # make the whole read-only region above writable at once
+                targets.add((hi, ahi - hi))
+    if not targets:
+        return 0  # nothing yet; caller polls
+    sc_addr = _find_syscall_gadget(fh, pid)
+    if sc_addr is None:
+        log("mprotect: no syscall gadget found in tracee")
+        return 0
+    done = 0
+    for addr, length in sorted(targets):
+        if _inject_mprotect(fh, pid, sc_addr, addr, length):
+            done += 1
+            log("mprotect: %#x (+%#x) above stack -> rw" % (addr, length))
+    log("mprotect: %d region(s) flipped" % done)
+    return done
+
+
 def find_cave(text, text_rva, size=11):
-    """Find a run of int3 padding in .text to host the gate-call cave."""
+    """Find a run of int3 padding in .text to host the gate-call cave.
+
+    Prefer padding near the syscall gadgets: the tamper scanner tolerates
+    modifications in that neighbourhood (the gadget sites themselves are
+    patched in every passing configuration) but flagged the first padding
+    run in .text (+0x5274), which made the whole patch ineffective.
+    """
+    search_order = []
+    # gadget neighbourhood first: 0x80c0000..0x80d8000
+    lo, hi = 0x80C0000, 0x80D8000
+    seg = text[lo - text_rva:hi - text_rva]
+    for pad in (b"\xcc" * size, b"\x90" * size, b"\x00" * size):
+        off = seg.find(pad)
+        while off != -1:
+            search_order.append((lo + off, pad))
+            off = seg.find(pad, off + 1)
+    # fall back to anywhere in .text
     for pad in (b"\xcc" * size, b"\x90" * size, b"\x00" * size):
         off = text.find(pad)
-        if off != -1:
-            return text_rva + off, pad
-    return None, None
+        while off != -1:
+            search_order.append((text_rva + off, pad))
+            off = text.find(pad, off + 1)
+    if not search_order:
+        return None, None
+    cave_rva, pad = search_order[0]
+    return cave_rva, pad
 
 
 def verify_and_patch(fh, base, dry_run, tids=None):
@@ -265,21 +449,37 @@ def verify_and_patch(fh, base, dry_run, tids=None):
 
     text = read_mem(fh, base + TEXT_RVA, TEXT_SIZE)
 
-    cave_rva, pad = find_cave(text, TEXT_RVA)
-    if cave_rva is None:
-        raise RuntimeError("no code cave found in .text for the gate stub")
-    log("gate stub cave at +0x%x (was %s padding)"
-        % (cave_rva, pad[:2].hex()))
-    gate_stub = GATE_STUB  # call [0x7ffe1000]; not r15; ret
-    assert len(gate_stub) <= len(pad)
-
+    # v1 replaces whole gadgets with inline gate calls and needs no cave.
+    # Keep v1 byte-identical to the original successful run: do NOT write
+    # anything into .text padding (a code checksum over .text would flag
+    # it and the tamper response wipes our whole patch).
     v1 = bool(os.environ.get("D2_V1"))
+    vb = bool(os.environ.get("D2_VB"))
+    vc = bool(os.environ.get("D2_VC"))
+    cave_rva = None
+    gate_stub = GATE_STUB  # call [0x7ffe1000]; not r15; ret
+    # VB mode: static gadgets keep the original "not [rsp]; xchg" prefix
+    # (stack-top call sites fault on the ORIGINAL `not [rsp]` instruction,
+    # which the game's handler is far more likely to accept than bytes we
+    # injected) and emulate the syscall inline.  No cave needed.
+    if not v1 and not vb and not vc:
+        cave_rva, pad = find_cave(text, TEXT_RVA)
+        if cave_rva is None:
+            raise RuntimeError("no code cave found in .text for the gate stub")
+        log("gate stub cave at +0x%x (was %s padding)"
+            % (cave_rva, pad[:2].hex()))
+        assert len(gate_stub) <= len(pad)
     # v2 (default): keep every byte of the obfuscated wrapper and replace
     # only "syscall; not r15" with a call into the cave.  v1 (D2_V1=1):
-    # replace the whole gadget with a bare gate call.
+    # replace the whole gadget with a bare gate call.  VB (D2_VB=1):
+    # keep the first two wrapper instructions, then a bare gate call.
     for rva in STATIC_SITES:
         if v1:
             repl = GATE_CALL + b"\x90" * 10
+        elif vc:
+            repl = VC_STATIC
+        elif vb:
+            repl = VB_STATIC
         else:
             site = rva + 8  # offset of "0f 05 49 f7 d7" inside OLD_STATIC
             rel = cave_rva - (site + 5)
@@ -290,8 +490,13 @@ def verify_and_patch(fh, base, dry_run, tids=None):
                       "static syscall gadget +0x%x" % rva))
 
     # The dynamic-gadget builder: the movabs immediate IS the gadget code
-    # copied to a runtime page; point it at gate-call code instead.
-    plans.append((base + IMM_SITE, OLD_IMM, b"\x48\xb9" + GATE_CALL,
+    # copied to a runtime page; point it at gate code instead.  Default is
+    # the tail-call form (jmp [gate]); D2_IMM_CALL=1 restores the original
+    # known-good call[gate];ret form (double-ret through the page's last
+    # byte) that the successful old runs used.
+    imm_repl = GATE_CALL if os.environ.get("D2_IMM_CALL") else GATE_JMP
+    new_cmp = NEW_CMP_CALL if os.environ.get("D2_IMM_CALL") else NEW_CMP_JMP
+    plans.append((base + IMM_SITE, OLD_IMM, b"\x48\xb9" + imm_repl,
                   "dynamic-gadget immediate +0x%x" % IMM_SITE))
 
     # The variant gadget (tamper-sink tail): full replacement, as before.
@@ -303,14 +508,14 @@ def verify_and_patch(fh, base, dry_run, tids=None):
     cmp_sites = [TEXT_RVA + m.start()
                  for m in re.finditer(re.escape(OLD_CMP), text)]
     for rva in cmp_sites:
-        plans.append((base + rva, OLD_CMP, NEW_CMP,
+        plans.append((base + rva, OLD_CMP, new_cmp,
                       "integrity constant +0x%x" % rva))
 
     # Dispatch trampolines: v2 keeps them (the game's initializer runs and
     # populates the table itself); v1 parks the return address on the stack
     # instead of r15, so the xchg must go.
     tramp_sites = []
-    if v1:
+    if v1 or vc:
         for m in re.finditer(re.escape(TRAMP_XCHG + TRAMP_JMP), text):
             o = m.start()
             rel = struct.unpack_from("<i", text, o + 6)[0]
@@ -334,10 +539,12 @@ def verify_and_patch(fh, base, dry_run, tids=None):
         log("dry run: nothing written")
         return plans
 
-    # Cave last-ish: write the gate stub first so the gadget calls land on
-    # valid code the moment the gadget bytes change.
-    plans.append((base + cave_rva, pad, gate_stub + pad[len(gate_stub):],
-                  "gate stub cave +0x%x" % cave_rva))
+    # Cave first: write the gate stub so the gadget calls land on valid
+    # code the moment the gadget bytes change.  v1 writes no cave at all.
+    if cave_rva is not None:
+        plans.append((base + cave_rva, pad,
+                      gate_stub + pad[len(gate_stub):],
+                      "gate stub cave +0x%x" % cave_rva))
     for addr, _, replacement, label in plans:
         write_mem(fh, addr, replacement)
         check = read_mem(fh, addr, len(replacement))
@@ -371,10 +578,16 @@ def selftest(path):
         return rptr + (rva - va)
 
     patched = 0
+    if os.environ.get("D2_VC"):
+        st = VC_STATIC
+    elif os.environ.get("D2_VB"):
+        st = VB_STATIC
+    else:
+        st = GATE_CALL + b"\x90" * 10
     for rva in STATIC_SITES:
         o = file_off(rva)
         assert bytes(image[o:o + len(OLD_STATIC)]) == OLD_STATIC, hex(rva)
-        image[o:o + 18] = GATE_CALL + b"\x90" * 10
+        image[o:o + 18] = st
         patched += 1
     o = file_off(VARIANT_SITE)
     assert bytes(image[o:o + 10]) == OLD_STATIC_SHORT
@@ -382,13 +595,15 @@ def selftest(path):
     patched += 1
     o = file_off(IMM_SITE)
     assert bytes(image[o:o + len(OLD_IMM)]) == OLD_IMM
-    image[o:o + 10] = b"\x48\xb9" + GATE_CALL
+    image[o:o + 10] = b"\x48\xb9" + (
+        GATE_CALL if os.environ.get("D2_IMM_CALL") else GATE_JMP)
     patched += 1
     blob = bytes(image[rptr:rptr + rsize])
     n = 0
     for m in re.finditer(re.escape(OLD_CMP), blob):
         s = rptr + m.start()
-        image[s:s + 7] = NEW_CMP
+        image[s:s + 7] = (NEW_CMP_CALL if os.environ.get("D2_IMM_CALL")
+                          else NEW_CMP_JMP)
         n += 1
     patched += n
     t = 0
