@@ -5,8 +5,8 @@
 Get Dungeons II running under wine via BedrockOnLinux lpcemu. Branch
 `fix/dungeons2-shipping-exe`, repo `/home/marley/Nextcloud/Code/BedrockOnLinux`.
 NEVER ptrace the game (anti-debug kills it); SIGSTOP + /proc/*/mem reads are
-SAFE; logs GB-scale — grep/head, never cat; BEFORE any commit: pull official
-BedrockOnLinux (fork ~79 behind); port to
+SAFE; logs GB-scale — grep/head, never cat; official BedrockOnLinux upstream
+is fully merged (verified session 29); port to
 Blockintosh after it works.
 
 ## STATE: the game creates its window — the wmctrl milestone is HIT

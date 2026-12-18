@@ -12,8 +12,8 @@ syscall architecture) — superseded where this doc conflicts.
   handoff-doc updates. Not pushed.
 - Commit discipline (changed in session 29): the old "do not commit/push
   without asking" rule was REMOVED by the user from all handoff docs. Commit as
-  work completes; pull official BedrockOnLinux first (fork was ~79 behind);
-  push when syncing the branch.
+  work completes; official upstream is fully merged (verified session 29,
+  `merge-base --is-ancestor upstream/main HEAD` holds); push when syncing.
 - Deployed artifact: repo `lpcemu.so` == GDK-Proton `files/lib/lpcemu.so`,
   md5 `b85da46554743e5dc0ffaf20fcbfae2a`.
 - Build/deploy: `gcc -shared -fPIC -O2 -pthread -o lpcemu.so lpcemu.c -ldl`,
