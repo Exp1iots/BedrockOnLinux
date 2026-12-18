@@ -16,6 +16,8 @@ def log(msg):
 
 
 RUN = os.environ.get('D2_WRUN', '85')
+print(f'[  0.0s] watcher up (run {RUN}), searching for game pid',
+      flush=True)
 
 pid = None
 patched = False
@@ -39,20 +41,21 @@ def alive_pid(p_):
 
 
 def find_game():
+    # Runbook rule (matches d2_harness.find_game): wine-preloader exe +
+    # Shipping.exe cmdline.  The old comm/mmaps rule silently never
+    # matched in run 167 (0-byte log, no diagnostics).
     try:
         for p in os.listdir('/proc'):
             if not p.isdigit():
                 continue
             try:
-                comm = open(f'/proc/{p}/comm').read().strip()
-                if not comm.startswith('Dungeons'):
+                if 'wine-preloader' not in os.readlink(f'/proc/{p}/exe'):
                     continue
-                if not alive_pid(p):
-                    continue
-                with open(f'/proc/{p}/maps') as f:
-                    if any(line.startswith('140000000-') for line in f):
-                        return int(p)
-            except Exception:
+                cmd = open(f'/proc/{p}/cmdline', 'rb').read().decode(
+                    'latin1').lower()
+                if 'shipping.exe' in cmd and alive_pid(int(p)):
+                    return int(p)
+            except OSError:
                 continue
     except Exception:
         pass

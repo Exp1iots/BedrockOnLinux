@@ -29,6 +29,7 @@ loop matches cmdline in python (a bash case loop matches its own cmdline and
 SIGKILLs itself); logs are grep/tail-only, never cat.
 """
 import argparse
+import errno
 import glob
 import hashlib
 import json
@@ -259,7 +260,20 @@ def monitor(pid, freeze_stable, max_wait):
             samples.append(s)
             time.sleep(1.0)
             continue
-        except OSError:
+        except OSError as e:
+            # EIO: engine page not mapped yet (gate page appears seconds
+            # into boot -- run 167 false-DEAD here).  Stat-only until it
+            # maps.  Anything else (ESRCH etc.) is a real death.
+            if e.errno == errno.EIO:
+                s = {"t": t, "state": st, "utime": utime, "dark": True,
+                     "eio": True}
+                if not dark:
+                    log("engine page unmapped (EIO) -- stat-only until "
+                        "gate page appears")
+                    dark = True
+                samples.append(s)
+                time.sleep(1.0)
+                continue
             return "DEAD", samples
         samples.append(s)
         if s["PARKRIP"]:

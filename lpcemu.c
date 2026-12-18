@@ -1510,6 +1510,8 @@ static int engine_slot_write(u64 val)
 #define TDT_TAILCNT  0x1e0   /* u32: tables-pointer repairs by the stub */
 #define TDT_TAILN    0x1e4   /* u32: dispatches through patched tails */
 #define TDT_TAILEXP  0x1e8   /* u64: expected TEB+0x370 (from ORIG) */
+#define TDT_ARENA_LO 0x748   /* u64 mirror of g_arena_lo for the stub */
+#define TDT_ARENA_HI 0x750   /* u64 mirror of g_arena_hi for the stub */
 #define TDT_TAILJMP  0x1f0   /* u64: dispatcher entry (copied from ORIG) */
 #define TDT_TAILENTRY 0x1f8  /* u64: patched-tail target = the heal stub */
 #define TDT_PARKREG  0x200   /* u64[7]: stuck-park snapshot rip/addr/rax/
@@ -2699,6 +2701,15 @@ static volatile u64 g_segv_fixcnt, g_segv_fwdcnt;
  * anchored at the first HEAPHEAL'd header page, extended forward as the
  * walk marches.  Zero = no window yet (heal disabled). */
 static volatile u64 g_arena_lo, g_arena_hi;
+/* mirror the window into the engine page for the stub's ARENA-FAKE
+ * check (the stub's abs32 addressing cannot reach .so globals) */
+static void arena_mirror(void)
+{
+    if (g_engine_page) {
+        *(volatile u64 *)(g_engine_page + TDT_ARENA_LO) = g_arena_lo;
+        *(volatile u64 *)(g_engine_page + TDT_ARENA_HI) = g_arena_hi;
+    }
+}
 
 static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 {
@@ -2834,6 +2845,7 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
                     g_arena_lo = pga;
                     g_arena_hi = pga + 0x1020000ULL;
                 }
+                arena_mirror();
                 return;              /* re-execute the header store */
             }
         } else if (!writable) {
@@ -2851,6 +2863,7 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
                     g_arena_lo = pga;
                     g_arena_hi = pga + 0x1020000ULL;
                 }
+                arena_mirror();
                 return;
             }
         }
@@ -2898,6 +2911,7 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
                 u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
                 if (pga + 0x1000 > g_arena_hi)
                     g_arena_hi = pga + 0x1000 + 0x1020000ULL;
+                arena_mirror();
                 if (n < 20 || (n & 1023) == 0)
                     dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
                             "[%d] gate-segv: fix #%llu ARENAHEAL mmap "
@@ -3796,7 +3810,16 @@ static void tail_heal_install(u8 *pg)
     c[n++] = 0x90; c[n++] = 0x90; c[n++] = 0x90;          /* pad (was reload) */
     c[n++] = 0x49; c[n++] = 0x81; c[n++] = 0xE3;          /* and r11,~0xffff */
     { u32 v = 0xFFFF0000; memcpy(c + n, &v, 4); } n += 4; /* (sign-extends) */
-    c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x1A;          /* mov [rdx],r11 */
+    c[n++] = 0x4C; c[n++] = 0x89; c[n++] = 0x1A;          /* mov [rdx],r11 */
+    /* run 168 ARENA-FAKE (see .fake below): route the completed align
+     * path through the size-signature grant.  The fake block itself
+     * lives AFTER .deny — inserting it here pushed .term/.thrd/.deny
+     * past rel8 range and the u8-cast labels silently wrapped (sim:
+     * je .term decoded to -0x6F, landing 0x100 below the stub).  All
+     * run-167 block offsets are preserved; the fake is reached by this
+     * short forward jmp and its two failure exits jump back to
+     * .adone. */
+    int jf = n; n += 2;                                   /* jmp .fake */
     int adone = n;                                        /* .adone: */
     c[n++] = 0xF0; c[n++] = 0xFF; c[n++] = 0x04; c[n++] = 0x25;
     { u32 a = (u32)(page + TDT_TAILN); memcpy(c + n, &a, 4); } n += 4;
@@ -3817,6 +3840,39 @@ static void tail_heal_install(u8 *pg)
     { u32 a = (u32)(page + TDT_DENYCNT); memcpy(c + n, &a, 4); } n += 4;
     c[n++] = 0xB8; c[n++] = 0x22; c[n++] = 0x00; c[n++] = 0x00; c[n++] = 0xC0;
     c[n++] = 0xC3;                                        /* mov eax,c0000022; ret */
+    int fake = n;                                         /* .fake: */
+    /* run 168 ARENA-FAKE v2 (size-signature grant): run 168 showed
+     * FAKECNT=0 at 400M dispatches with the window armed — the walk
+     * marches +0x1001000 per failure and was already gigabytes past
+     * ARENA_HI before the tails were patched (the packer decrypts them
+     * mid-boot; ~1s of marching at 13M/s escapes the 16MB window), so
+     * the in-window test never matched.  The walk's dispatches have an
+     * exact position-independent signature instead: *r9 == 0x1001000
+     * (the wrapper's RegionSize cell; r9 = &RegionSize per the NT ABI
+     * for every NtAllocateVirtualMemory, and only the walk uses that
+     * size).  On match, grant the PREFERRED base — ARENA_LO, the healed
+     * header/walk-stack page, i.e. where the game first tried to
+     * anchor — by storing it into *rdx (the BaseAddress cell the
+     * wrapper returns as the arena base).  The walk exits with a sane
+     * base no matter how far rbx marched (a marched candidate would be
+     * past the 47-bit limit = garbage).  ARENAHEAL backs the granted
+     * span on fault (= Windows committed zero pages).  Falls back to
+     * the real dispatch when the window is unarmed (0) or the size
+     * differs (genuine allocs must go to wine).  Clobbers rax (dead:
+     * eax==0x18 already matched when .fake is reached) + rcx + flags. */
+    c[n++] = 0x48; c[n++] = 0x8B; c[n++] = 0x0C; c[n++] = 0x25;
+    { u32 a = (u32)(page + TDT_ARENA_LO); memcpy(c + n, &a, 4); } n += 4;
+    c[n++] = 0x48; c[n++] = 0x85; c[n++] = 0xC9;          /* test rcx,rcx */
+    int jzF1 = n; n += 2;                                 /* jz .adone */
+    c[n++] = 0x49; c[n++] = 0x8B; c[n++] = 0x01;          /* mov rax,[r9] */
+    c[n++] = 0x48; c[n++] = 0x3D;                         /* cmp rax,0x1001000 */
+    { u32 v = 0x1001000; memcpy(c + n, &v, 4); } n += 4;
+    int jneF2 = n; n += 2;                                /* jne .adone */
+    c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x0A;          /* mov [rdx],rcx */
+    c[n++] = 0xF0; c[n++] = 0xFF; c[n++] = 0x04; c[n++] = 0x25;
+    { u32 a = (u32)(page + TDT_FAKECNT); memcpy(c + n, &a, 4); } n += 4;
+    c[n++] = 0x31; c[n++] = 0xC0;                         /* xor eax,eax */
+    c[n++] = 0xC3;                                        /* ret: STATUS_SUCCESS */
     { u32 v = term_ssn; memcpy(c + cmpT + 1, &v, 4); }
     { u32 v = thrd_ssn; memcpy(c + cmpH + 1, &v, 4); }
     /* run 163: the cmp OPCODES were never written — the reserved byte
@@ -3836,7 +3892,10 @@ static void tail_heal_install(u8 *pg)
     c[jzA1] = 0x74; c[jzA1 + 1] = (u8)(adone - (jzA1 + 2));
     c[jzA2] = 0x74; c[jzA2 + 1] = (u8)(adone - (jzA2 + 2));
     c[jzA3] = 0x74; c[jzA3 + 1] = (u8)(adone - (jzA3 + 2));
-    if (n != 0x96) {
+    c[jzF1] = 0x74; c[jzF1 + 1] = (u8)(adone - (jzF1 + 2));
+    c[jneF2] = 0x75; c[jneF2 + 1] = (u8)(adone - (jneF2 + 2));
+    c[jf]   = 0xEB; c[jf + 1]   = (u8)(fake - (jf + 2));
+    if (n != 0xBE) {
         LOGF("tail-heal: stub build len %d unexpected", n);
         return;
     }
