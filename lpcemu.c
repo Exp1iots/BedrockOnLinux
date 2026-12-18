@@ -1496,7 +1496,16 @@ static int engine_slot_write(u64 val)
  * data live in the free 0x80-0x47f window (guard at 0x480, the thunk
  * installer's memset starts at 0x1000). */
 #define TDT_TAILHEAL 0x100   /* heal stub code (entered via patched tail) */
-#define TDT_TAILPARK 0x178   /* 2-byte spin loop: fatal-fault parking */
+#define TDT_TAILPARK 0x1d0   /* 2-byte spin loop: fatal-fault parking.
+                              * Run 167: was 0x178 — INSIDE the stub's
+                              * 0x100..0x195 span, so the stub build
+                              * overwrote the EB FE with stub bytes
+                              * (sim: 98 49 = cwde;cmp r10,-2...) and a
+                              * "parked" thread re-entered the stub and
+                              * re-dispatched with fault-time registers —
+                              * the run-165/166 FWD/park spirals.  0x1d0
+                              * is in the free gap (stub ends 0x196,
+                              * TAILDENY starts 0x1dc). */
 #define TDT_TAILDENY 0x1dc   /* u32: wine SSN of the last tail deny */
 #define TDT_TAILCNT  0x1e0   /* u32: tables-pointer repairs by the stub */
 #define TDT_TAILN    0x1e4   /* u32: dispatches through patched tails */
@@ -2686,6 +2695,10 @@ static int derail_heal(ucontext_t *uc, u64 rip, u64 addr, const char *why)
 
 static struct sigaction g_old_segv;
 static volatile u64 g_segv_fixcnt, g_segv_fwdcnt;
+/* run 167 ARENAHEAL window: [lo, hi) = the game's believed arena span,
+ * anchored at the first HEAPHEAL'd header page, extended forward as the
+ * walk marches.  Zero = no window yet (heal disabled). */
+static volatile u64 g_arena_lo, g_arena_hi;
 
 static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 {
@@ -2815,6 +2828,12 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
                             (int)getpid(), (unsigned long long)n,
                             (unsigned long long)pga,
                             (unsigned long long)rip);
+                /* run 167: anchor the arena heal window (see ARENAHEAL
+                 * below) at the first header page. */
+                if (!g_arena_lo) {
+                    g_arena_lo = pga;
+                    g_arena_hi = pga + 0x1020000ULL;
+                }
                 return;              /* re-execute the header store */
             }
         } else if (!writable) {
@@ -2825,6 +2844,77 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
                     dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
                             "[%d] gate-segv: fix #%llu HEAPHEAL mprotect "
                             "page %llx rw (store rip=%llx)\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)pga,
+                            (unsigned long long)rip);
+                if (!g_arena_lo) {
+                    g_arena_lo = pga;
+                    g_arena_hi = pga + 0x1020000ULL;
+                }
+                return;
+            }
+        }
+    }
+    /* run 167 ARENAHEAL: the game's allocator keeps its STATE inside the
+     * 16MB arena it believes was pre-reserved at boot — runs 165/166
+     * faulted with rax=0x18 (NtAllocateVirtualMemory), rdx=0 (NULL base)
+     * and r9 = &(arena+0xfc8) as the RegionSize OUT-POINTER, i.e. wine
+     * itself faulted dereferencing a game variable that lives in the
+     * never-reserved span.  The faulting rip therefore lands inside
+     * wine's ntdll, the walk, or the sub-allocator — rip-agnostic is the
+     * only predicate that covers all three.  Heal ANY data fault (not an
+     * execute fault) addressed inside the tracked arena window: mmap
+     * fresh RW when unmapped, mprotect when it is a PROT_NONE reserve
+     * (wine's own VMA is kept).  Reads of fresh pages return zeros — the
+     * same values Windows would show for never-written header fields.
+     * The window extends forward as the walk marches (rbx += 0x1001000
+     * per failed candidate).  The (rip,addr) repeat net (STUCKPARK) still
+     * catches a heal that fails to take. */
+    if (g_arena_lo && (u64)addr >= g_arena_lo &&
+        (u64)addr < g_arena_hi && (u64)rip != (u64)addr) {
+        u64 pga = (u64)addr & ~0xfffULL;
+        int mapped = 0, writable = 0;
+        FILE *f = fopen("/proc/self/maps", "r");
+        if (f) {
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                u64 a, b;
+                char perms[8];
+                if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) != 3)
+                    continue;
+                if (pga >= a && pga < b) {
+                    mapped = 1;
+                    writable = (perms[1] == 'w');
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        if (!mapped) {
+            if (mmap((void *)(uintptr_t)pga, 0x1000,
+                     PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                     -1, 0) == (void *)(uintptr_t)pga) {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (pga + 0x1000 > g_arena_hi)
+                    g_arena_hi = pga + 0x1000 + 0x1020000ULL;
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu ARENAHEAL mmap "
+                            "page %llx (rip=%llx)\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)pga,
+                            (unsigned long long)rip);
+                return;
+            }
+        } else if (!writable) {
+            if (mprotect((void *)(uintptr_t)pga, 0x1000,
+                         PROT_READ | PROT_WRITE) == 0) {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu ARENAHEAL mprotect "
+                            "page %llx rw (rip=%llx)\n",
                             (int)getpid(), (unsigned long long)n,
                             (unsigned long long)pga,
                             (unsigned long long)rip);
@@ -3657,8 +3747,6 @@ static void tail_heal_install(u8 *pg)
     *(volatile u64 *)(pg + TDT_TAILENTRY) = page + TDT_TAILHEAL;
     *(volatile u32 *)(pg + TDT_TAILCNT) = 0;
     *(volatile u32 *)(pg + TDT_TAILN) = 0;
-    pg[TDT_TAILPARK] = 0xEB;                    /* park: jmp $ */
-    pg[TDT_TAILPARK + 1] = 0xFE;
     u8 *c = pg + TDT_TAILHEAL;
     int n = 0;
     c[n++] = 0x41; c[n++] = 0x89; c[n++] = 0xC3;          /* mov r11d,eax */
@@ -3678,15 +3766,21 @@ static void tail_heal_install(u8 *pg)
     c[n++] = 0xF0; c[n++] = 0xFF; c[n++] = 0x04; c[n++] = 0x25;
     { u32 a = (u32)(page + TDT_TAILCNT); memcpy(c + n, &a, 4); } n += 4;
     int count = n;                                        /* .count: */
-    /* run 165: Alloc base align.  The commit loop's base is fine-grained
-     * (0x...038) and its walk step (0x1001000) never changes the low 12
-     * bits, so the raw syscall can NEVER see a 64K-aligned base and the
-     * loop mathematically cannot converge.  The wrapper adapts to the
-     * OUT base (rax = [local] on success), so rounding *rdx down to the
-     * 64K granularity is invisible to the game and gives wine a legal
-     * request.  eax==0x18 only (NtAllocateVirtualMemory); rdx=Base* per
-     * the ABI (DIAGRDX[0x18] confirmed).  Clobbers r11 only (dead at
-     * dispatcher entry). */
+    /* run 167: Alloc base align-UP (was round-down, same byte length:
+     * the old second reload is 3 nops, so every label offset stays put).
+     * The commit loop's base is fine-grained (0x...038) and its walk step
+     * (0x1001000) never changes the low 12 bits, so the raw syscall can
+     * NEVER see a 64K-aligned base and the loop mathematically cannot
+     * converge.  The wrapper adapts to the OUT base (rax = [local] on
+     * success), so rounding *rdx up to the 64K granularity is invisible
+     * to the game and gives wine a legal request — and a reservation that
+     * STARTS ABOVE the game's expected section view (~0x1000 above the
+     * base) instead of covering it.  eax==0x18 only (NtAllocateVirtual-
+     * Memory); rdx=Base* per the ABI (DIAGRDX[0x18] confirmed).  Clobbers
+     * r11 only (dead at dispatcher entry).  NOTE (run 165 evidence): the
+     * pre-align build hit the same view fault, so alignment is not the
+     * root blocker — this is the handoff's overlap experiment; decision
+     * rule: walk exits + LPC thread still faults => overlap theory dead. */
     int algn = n;
     c[n++] = 0x3D;                                        /* cmp eax,0x18 */
     { u32 v = 0x18; memcpy(c + n, &v, 4); } n += 4;
@@ -3696,10 +3790,10 @@ static void tail_heal_install(u8 *pg)
     c[n++] = 0x4C; c[n++] = 0x8B; c[n++] = 0x1A;          /* mov r11,[rdx] */
     c[n++] = 0x4D; c[n++] = 0x85; c[n++] = 0xDB;          /* test r11,r11 */
     int jzA2 = n; n += 2;                                 /* jz .adone */
-    c[n++] = 0x49; c[n++] = 0x81; c[n++] = 0xE3;          /* and r11,0xffff */
+    c[n++] = 0x49; c[n++] = 0x81; c[n++] = 0xC3;          /* add r11,0xffff */
     { u32 v = 0xFFFF; memcpy(c + n, &v, 4); } n += 4;
-    int jzA3 = n; n += 2;                                 /* jz .adone */
-    c[n++] = 0x4C; c[n++] = 0x8B; c[n++] = 0x1A;          /* mov r11,[rdx] */
+    int jzA3 = n; n += 2;                                 /* jz .adone (dead) */
+    c[n++] = 0x90; c[n++] = 0x90; c[n++] = 0x90;          /* pad (was reload) */
     c[n++] = 0x49; c[n++] = 0x81; c[n++] = 0xE3;          /* and r11,~0xffff */
     { u32 v = 0xFFFF0000; memcpy(c + n, &v, 4); } n += 4; /* (sign-extends) */
     c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x1A;          /* mov [rdx],r11 */
@@ -3746,6 +3840,11 @@ static void tail_heal_install(u8 *pg)
         LOGF("tail-heal: stub build len %d unexpected", n);
         return;
     }
+    /* park bytes AFTER the stub build: the run-165 order wrote them at
+     * 0x178 first and the stub then overwrote them (they now live at
+     * 0x1d0, outside the stub, but keep the safe order anyway). */
+    pg[TDT_TAILPARK] = 0xEB;                    /* park: jmp $ */
+    pg[TDT_TAILPARK + 1] = 0xFE;
     LOGF("tail-heal: stub %lx len=%d exp=%lx disp=%lx park=%lx "
          "deny=%x/%x", page + TDT_TAILHEAL, n, exp, disp,
          page + TDT_TAILPARK, term_ssn, thrd_ssn);
