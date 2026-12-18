@@ -175,6 +175,25 @@ def wait_and_patch(timeout=120):
                 print("game hand-off during delay: now pid %d (%s)"
                       % (pid, reason))
     print("patching process %d" % pid)
+    if os.environ.get("D2_LETALONE"):
+        # The lpcemu engine preinstalls the whole gate now; the patch
+        # flow's PTRACE_ATTACH trips the protection's anti-debug and the
+        # game self-destructs within ~2s (runs 80-85 all died exactly
+        # here: stop_process times out with "threads never stopped" and
+        # the watcher sees a zombie).  Read-only state print only — same
+        # wording so the launcher's grep still matches.
+        try:
+            with open("/proc/%d/mem" % pid, "rb", 0) as fh:
+                fh.seek(0x7FFE0308)
+                flag = fh.read(1)
+                fh.seek(0x7FFE1000)
+                ptr = fh.read(8)
+            print("gate state at patch: flag=%s ptr=%s"
+                  % (flag.hex(), ptr.hex()), flush=True)
+        except OSError as exc:
+            print("gate state unreadable: %s" % exc, flush=True)
+        print("D2_LETALONE: patch flow skipped, game left running")
+        return pid
     detached = gate.stop_process(pid)
     plans = None
     try:

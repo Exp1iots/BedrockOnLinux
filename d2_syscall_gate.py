@@ -580,6 +580,11 @@ def verify_and_patch(fh, base, dry_run, tids=None):
     # Keep v1 byte-identical to the original successful run: do NOT write
     # anything into .text padding (a code checksum over .text would flag
     # it and the tamper response wipes our whole patch).
+    nostatic = bool(os.environ.get("D2_NOSTATIC"))
+    if nostatic:
+        log("static gadget/cave patching disabled (D2_NOSTATIC): "
+            "the cave stub's `not r15` clobbers the init's zero constant "
+            "and breaks the gate init's alloc when it runs post-resume")
     v1 = bool(os.environ.get("D2_V1"))
     vb = bool(os.environ.get("D2_VB"))
     vc = bool(os.environ.get("D2_VC"))
@@ -662,6 +667,23 @@ def verify_and_patch(fh, base, dry_run, tids=None):
     log("verified %d patch site(s): %d gadget(s), %d integrity constant(s)"
         % (len(plans), len(STATIC_SITES) + 2, len(cmp_sites)))
 
+    if nostatic:
+        # verify-only: write nothing into .text; keep the game's own
+        # alloc gadget + trampoline builder intact so the gate init can
+        # complete after resume.  Null-deref patching still runs.
+        log("D2_NOSTATIC: 0 static site(s) written")
+        if dry_run:
+            return plans
+        if os.environ.get("D2_KEEPGATE"):
+            keep_gate(fh, base)
+        if os.environ.get("D2_NONULLPATCH"):
+            log("null-deref patching disabled (D2_NONULLPATCH)")
+        else:
+            patch_null_derefs(fh, base)
+        if os.environ.get("D2_FIX_TEB") and GAME_PID:
+            widen_teb_stacks(fh, GAME_PID)
+        return plans
+
     if dry_run:
         log("dry run: nothing written")
         return plans
@@ -678,9 +700,177 @@ def verify_and_patch(fh, base, dry_run, tids=None):
         if check != replacement:
             raise RuntimeError("%s: write did not stick" % label)
     log("wrote %d patch site(s)" % len(plans))
+    if os.environ.get("D2_NONULLPATCH"):
+        log("null-deref patching disabled (D2_NONULLPATCH)")
+    else:
+        patch_null_derefs(fh, base)
     if os.environ.get("D2_FIX_TEB") and GAME_PID:
         widen_teb_stacks(fh, GAME_PID)
     return plans
+
+
+NULLDERF_PAT = re.compile(
+    rb'\x4c\x8b\x15(....)'            # mov r10,[rip+rel32]  (gate_ptr)
+    rb'\x4d\x8b\x12'                  # mov r10,[r10]        <- NULL-deref
+    rb'\x49\xc1\xea\x30'              # shr r10,0x30
+    rb'\x49\x81\xca(....)'            # or r10,<imm32>  (any per-site magic)
+    rb'\x49\x81\xfa(....)'            # cmp r10,<imm32> (any per-site magic)
+    rb'\x41\x5a'                      # pop r10
+    rb'\x74(.)'                       # je rel8 -> pass
+, re.S)
+NULLDERF_OFF, NULLDERF_LEN = 0x800000, 0x100000
+
+
+def keep_gate(fh, base):
+    """D2_KEEPGATE: NOP the gate init's writes to the dispatch globals so
+    the init can never tear the (pre-installed or its own) gate down:
+      +0x80AE466  mov [rip+..],rax  (7B) — store alloc result (0 on fail)
+      +0x80AE46D  mov [rip+..],rax  (7B) — store alloc result (gate_base)
+      +0x80AE55E  add [rip+..],rbx  (7B) — re-bias to its own trampoline
+    With all three gone, lpcemu's pre-installed dispatch page survives
+    every init pass, and the init's own keystream/trampoline writes go to
+    the sacrificial page lpcemu keeps at [0x14ae76fe8].  Must run at
+    suspend time: the code pages are EIO to /proc/*/mem while the game
+    runs."""
+    nops7 = b"\x90" * 7
+    sites = (
+        (0x80AE466, bytes.fromhex("4889057" "38bdc02"), nops7,
+         "init store [gate_ptr],rax"),
+        (0x80AE46D, bytes.fromhex("4889057" "48bdc02"), nops7,
+         "init store [gate_base],rax"),
+        (0x80AE55E, bytes.fromhex("48011d7b8adc02"), nops7,
+         "init add [gate_ptr],rbx"),
+    )
+    for rva, expected, nops, label in sites:
+        addr = base + rva
+        actual = read_mem(fh, addr, len(expected))
+        if actual == nops:
+            log("keep-gate +0x%x: already NOPed" % rva)
+            continue
+        if actual != expected:
+            log("keep-gate +0x%x: bytes do not match (%s), skipped"
+                % (rva, actual.hex()))
+            continue
+        write_mem(fh, addr, nops)
+        check = read_mem(fh, addr, len(nops))
+        if check != nops:
+            log("keep-gate +0x%x: write did not stick" % rva)
+            continue
+        log("keep-gate +0x%x: NOPed (%s)" % (rva, label))
+
+
+def patch_null_derefs(fh, base):
+    """Null-safe the re-dispatch gate checks: a NULL gate_ptr currently
+    derefs at mov r10,[r10] and lands in the fatal sink.  Insert
+    `test r10,r10; je <pass>` so the NULL case takes the game's own
+    pass path (recoverable) instead.  Replacement is 37 bytes vs the
+    32-byte match; the 5 overflow bytes are fail-sink-only.
+
+    NOTE: the game's code region exposes at least two different views to
+    external readers (plaintext vs a second code view), and which view a
+    read sees varies with time and access pattern at patch time; minutes
+    after launch the pages go EIO entirely.  Empirically the small reads
+    used by the verify step and the 0x60-byte hexdump reliably see the
+    plaintext view, so: try the known site directly first, then scan with
+    small overlapping reads, retrying a few passes."""
+    probe = bytes.fromhex('4c8b1506edd9024d8b12')
+
+    def patch_one(addr_rva, match):
+        old_rel8 = int.from_bytes(match.group(4), 'little', signed=True)
+        off = 0
+        je_off = off + 30
+        pass_abs = je_off + 2 + old_rel8
+        new = bytearray(match.group(0)[:7])        # mov r10,[gate_ptr]
+        new += b'\x4d\x85\xd2'                     # test r10,r10
+        rel = pass_abs - (7 + 3 + 2)               # je over the deref on NULL
+        new += b'\x74' + (rel & 0xff).to_bytes(1, 'little')
+        new += match.group(0)[7:-2]                # deref..pop r10 (orig)
+        je2_at = len(new)
+        rel2 = pass_abs - (je2_at + 2)
+        if not (-128 <= rel <= 127 and -128 <= rel2 <= 127):
+            log("null-deref +0x%x: rel out of range (%d/%d), skipped"
+                % (addr_rva, rel, rel2))
+            return False
+        new += b'\x74' + (rel2 & 0xff).to_bytes(1, 'little')
+        write_mem(fh, base + addr_rva, bytes(new))
+        check = read_mem(fh, base + addr_rva, len(new))
+        if check != bytes(new):
+            log("null-deref +0x%x: write did not stick" % addr_rva)
+            return False
+        log("null-deref patch +0x%x (pass rel %+d)" % (addr_rva, old_rel8))
+        return True
+
+    # pass 0: the known crash-site page, direct page read (hexdump-style);
+    # patch EVERY match in the page (there are at least two: 0x80d8051 and
+    # 0x80d82d3)
+    n = 0
+    try:
+        page = read_mem(fh, base + 0x80d8000, 0x1000)
+        for m in NULLDERF_PAT.finditer(page):
+            if patch_one(0x80d8000 + m.start(), m):
+                n += 1
+        if not n:
+            log("null-deref: known site page: probe@%s no pattern"
+                % page.find(probe))
+    except OSError as exc:
+        log("null-deref: known site read failed: %s" % exc)
+    # always: hexdump the second re-dispatch copy (rva 0x80d8a94) — its
+    # gate check may use different (or,cmp) magic than the patched sites
+    try:
+        dump = read_mem(fh, base + 0x80d8a94, 0x80)
+        for i in range(0, len(dump), 16):
+            log("redispatch 0x%08x  %s" % (0x80d8a94 + i,
+                                           dump[i:i+16].hex(' ')))
+    except OSError as exc:
+        log("null-deref redispatch dump failed: %s" % exc)
+
+    # passes 1..N: small overlapping reads over the scan range (other pages)
+    if not n:
+        for attempt in range(3):
+            found = []
+            a = base + NULLDERF_OFF
+            end = base + NULLDERF_OFF + NULLDERF_LEN
+            win = 0x60
+            step = 0x40
+            ok_pages = bad_pages = 0
+            while a < end:
+                try:
+                    buf = read_mem(fh, a, win)
+                except OSError:
+                    buf = b''
+                if len(buf) == win:
+                    ok_pages += 1
+                else:
+                    bad_pages += 1
+                for m in NULLDERF_PAT.finditer(buf):
+                    rva = NULLDERF_OFF + (a - base) + m.start()
+                    found.append((rva, m))
+                a += step
+            log("null-deref small-scan pass %d: ok=%d short=%d found=%d"
+                % (attempt, ok_pages, bad_pages, len(found)))
+            if not found and ok_pages == 0:
+                break
+            for rva, m in found:
+                # re-read at the exact site to get a fresh match object
+                try:
+                    site = read_mem(fh, base + rva, 0x40)
+                except OSError:
+                    continue
+                m2 = NULLDERF_PAT.search(site)
+                if m2 and m2.start() == 0 and patch_one(rva, m2):
+                    n += 1
+            if n:
+                break
+    if not n:
+        log("null-deref: 0 sites matched in scan range")
+        # diagnostic: hexdump around the known crash site rva 0x80d82d3
+        try:
+            dump = read_mem(fh, base + 0x80d82b0, 0x60)
+            for i in range(0, len(dump), 16):
+                log("0x%08x  %s" % (0x80d82b0 + i, dump[i:i+16].hex(' ')))
+        except OSError as exc:
+            log("null-deref dump failed: %s" % exc)
+    return n
 
 
 def selftest(path):

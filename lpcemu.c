@@ -29,6 +29,16 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <ucontext.h>
+#include <time.h>
+#include <sys/prctl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <linux/audit.h>
+#include <pty.h>
+#include <sys/wait.h>
 
 typedef uint8_t  u8;
 typedef uint16_t u16;
@@ -91,6 +101,15 @@ static void L(const char *fmt, ...)
 {
     if (!g_log) return;
     pthread_mutex_lock(&g_log_mtx);
+    /* boot-relative monotonic ms: comparable across processes and with
+     * the watcher's time.monotonic() — forensics need the flip->death
+     * gap, which the old timestamp-free format could not give */
+    {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long ms = now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
+        fprintf(g_log, "[%d][+%lldms] ", (int)getpid(), ms);
+    }
     va_list ap; va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
     fputc('\n', g_log);
@@ -99,6 +118,43 @@ static void L(const char *fmt, ...)
     pthread_mutex_unlock(&g_log_mtx);
 }
 #define LOGF(...) do { if (g_log) L(__VA_ARGS__); } while (0)
+
+/* ---- prctl interpose ----
+ * Only a process itself can flip its dumpable flag, and run 84 showed
+ * /proc/pid/mem going EACCES (dumpable=0) before every silent death —
+ * the tamper sweep hides from /proc tools before killing.  Fake success
+ * for PR_SET_DUMPABLE(0) so visibility is kept; pass everything else
+ * straight through.  Raw syscalls that skip libc are caught by the
+ * seccomp tripwire (gate_tripwire_install). */
+static volatile u64 g_dumpable_fakes;
+
+int prctl(int option, ...)
+{
+    va_list ap;
+    va_start(ap, option);
+    unsigned long a1 = va_arg(ap, unsigned long);
+    unsigned long a2 = va_arg(ap, unsigned long);
+    unsigned long a3 = va_arg(ap, unsigned long);
+    unsigned long a4 = va_arg(ap, unsigned long);
+    va_end(ap);
+    if (option == PR_SET_DUMPABLE && a1 == 0) {
+        u64 n = __sync_fetch_and_add(&g_dumpable_fakes, 1);
+        if (n < 8)
+            LOGF("prctl: PR_SET_DUMPABLE(0) faked from %p",
+                 __builtin_return_address(0));
+        return 0;
+    }
+    return (int)syscall(__NR_prctl, option, a1, a2, a3, a4);
+}
+
+/* 1 once the preinstall loop has seen the game image mapped: scopes the
+ * terminate interpose (deny-all in the game, suicide-pattern-only
+ * elsewhere) */
+static volatile int g_game_image;
+/* reduced hook mode for helper/service wine processes: only the
+ * anti-debug + terminate wrappers install (see hook_thread) */
+static volatile int g_reduced_hooks;
+static volatile int g_tripwire_armed;   /* seccomp tripwire filter live */
 
 /* ---------------- handle table ---------------- */
 #define HT_SIZE 256
@@ -240,15 +296,108 @@ typedef struct {
 static PENDING g_pending[MAX_PENDING];
 static u32     g_next_conn = 1;
 static char    g_last_port[128];
+static int     g_last_server_fd = -1;   /* last emulated server port socket */
 static pthread_mutex_t g_pend_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 /* accepted (server-side comm) connections: fd kept in handle table */
 
 /* ---------------- emulated NT functions (SysV, same sigs as wine's) ---- */
 
+/* SIGSEGV-safe peek via /proc/self/mem.  The LPC fn_array slots we hijack
+ * are ALSO raw-syscall entry points for wine's own DLLs (slot 0x22 is
+ * wine's ZwResetEvent, 0xa0 ZwLoadDriver, 0xb8 ZwOpenThreadToken, ...):
+ * when the arriving call is not an lpcemu port call, every emu must
+ * forward to the original wine handler instead of guessing. */
+static int mem_peek(u64 addr, void *buf, size_t len);
+static int mem_poke(u64 addr, const void *buf, size_t len);
+static void engine_maintain(void);
+static int direct_peek(u64 addr, void *buf, size_t len);
+static int direct_poke(u64 addr, const void *buf, size_t len);
+static int mem_peek(u64 addr, void *buf, size_t len)
+{
+    int fd = open("/proc/self/mem", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = pread(fd, buf, len, (off_t)addr);
+    close(fd);
+    return n == (ssize_t)len;
+}
+static u64 hook_orig_by_ssn(u32 ssn);   /* defined with the hook table */
+
+/* positional forward: reproduces the caller's rcx/rdx/r8/r9 (+2 stack
+ * args) into the original wine handler at that slot */
+static int g_fwd_logged;
+#define FWD_LOG(...) do { if (g_fwd_logged < 300) { g_fwd_logged++; LOGF(__VA_ARGS__); } } while (0)
+
+static NTSTATUS fwd4(u32 ssn, u64 a, u64 b, u64 c, u64 d)
+{
+    u64 f = hook_orig_by_ssn(ssn);
+    FWD_LOG("fwd4 ENTER slot %x orig=%lx (%lx,%lx,%lx,%lx)", ssn, f, a, b, c, d);
+    if (!f) return STATUS_INVALID_HANDLE;
+    NTSTATUS st = ((NTSTATUS (*)(u64, u64, u64, u64))f)(a, b, c, d);
+    FWD_LOG("fwd4 slot %x -> %x", ssn, st);
+    return st;
+}
+
+static NTSTATUS fwd5(u32 ssn, u64 a, u64 b, u64 c, u64 d, u64 e)
+{
+    u64 f = hook_orig_by_ssn(ssn);
+    FWD_LOG("fwd5 ENTER slot %x orig=%lx (%lx,%lx,%lx,%lx,%lx)", ssn, f, a, b, c, d, e);
+    if (!f) return STATUS_INVALID_HANDLE;
+    NTSTATUS st = ((NTSTATUS (*)(u64, u64, u64, u64, u64))f)(a, b, c, d, e);
+    FWD_LOG("fwd5 slot %x -> %x", ssn, st);
+    return st;
+}
+
+static NTSTATUS fwd6(u32 ssn, u64 a, u64 b, u64 c, u64 d, u64 e, u64 g)
+{
+    u64 f = hook_orig_by_ssn(ssn);
+    FWD_LOG("fwd6 ENTER slot %x orig=%lx (%lx,%lx,%lx,%lx,%lx,%lx)", ssn, f, a, b, c, d, e, g);
+    if (!f) return STATUS_INVALID_HANDLE;
+    NTSTATUS st = ((NTSTATUS (*)(u64, u64, u64, u64, u64, u64))f)(a, b, c, d, e, g);
+    FWD_LOG("fwd6 slot %x -> %x", ssn, st);
+    return st;
+}
+
 /* NtCreatePort(PHANDLE, OBJECT_ATTRIBUTES*, ULONG info_len, ULONG data_len, ULONG *reserved) */
 static NTSTATUS emu_NtCreatePort(HANDLE *handle, OBJECT_ATTRIBUTES *attr, ULONG info_len, ULONG data_len, ULONG *reserved)
 {
+    /* diagnostic: dump the raw call shape once per process — the game's
+     * slot-0xb8 calls didn't match the expected NtCreatePort shape, so
+     * capture everything (args 1-5 + pointed-to memory) to learn it. */
+    static int b8_shape_logged = 0;
+    if (!b8_shape_logged) {
+        b8_shape_logged = 1;
+        u64 a5 = 0;
+        __asm__ volatile ("movq 0x28(%%rbp), %0" : "=r"(a5) :: "memory");
+        LOGF("b8 shape: a1=%llx a2=%llx a3=%llx a4=%llx a5=%llx",
+             (u64)(uintptr_t)handle, (u64)(uintptr_t)attr,
+             (u64)(uintptr_t)info_len, (u64)(uintptr_t)data_len, a5);
+        u64 ptrs[4] = { (u64)(uintptr_t)handle, (u64)(uintptr_t)attr,
+                        (u64)(uintptr_t)info_len, (u64)(uintptr_t)data_len };
+        for (int i = 0; i < 4; i++) {
+            if (ptrs[i] > 0x10000) {
+                u8 buf[32];
+                if (mem_peek(ptrs[i], buf, sizeof(buf))) {
+                    LOGF("b8 shape: [%llx] %02x %02x %02x %02x %02x %02x %02x %02x "
+                         "%02x %02x %02x %02x %02x %02x %02x %02x",
+                         ptrs[i], buf[0], buf[1], buf[2], buf[3],
+                         buf[4], buf[5], buf[6], buf[7],
+                         buf[8], buf[9], buf[10], buf[11],
+                         buf[12], buf[13], buf[14], buf[15]);
+                } else {
+                    LOGF("b8 shape: [%llx] unreadable", ptrs[i]);
+                }
+            }
+        }
+    }
+    /* wine collision (slot 0xb8 = ZwOpenThreadToken): a real CreatePort
+     * has a proper OBJECT_ATTRIBUTES with Length 24 or 48; an
+     * OpenThreadToken call has a raw ACCESS_MASK in rdx instead. */
+    u32 oa_len = 0;
+    if ((u64)(uintptr_t)attr < 0x10000 ||
+        !mem_peek((u64)(uintptr_t)attr, &oa_len, 4) ||
+        (oa_len != 24 && oa_len != 48))
+        return fwd4(0x0b8, (u64)handle, (u64)attr, (u64)info_len, (u64)data_len);
     char name_utf8[128] = {0};
     us_to_utf8(attr ? attr->ObjectName : NULL, name_utf8, sizeof(name_utf8));
     LOGF("emu_NtCreatePort(name='%s' info=%u data=%u)", name_utf8, info_len, data_len);
@@ -276,25 +425,25 @@ static NTSTATUS emu_NtCreatePort(HANDLE *handle, OBJECT_ATTRIBUTES *attr, ULONG 
     /* record for the fake helper client */
     pthread_mutex_lock(&g_pend_mtx);
     snprintf(g_last_port, sizeof(g_last_port), "%s", absname);
+    g_last_server_fd = fd;
     pthread_mutex_unlock(&g_pend_mtx);
     LOGF("emu_NtCreatePort -> handle=%p fd=%d", handle ? *handle : 0, fd);
     return STATUS_SUCCESS;
 }
 
-/* NtListenPort(HANDLE, LPC_MESSAGE*) — accept one connection, deliver its
- * connection-request message. Blocks until a client connects. */
-static NTSTATUS emu_NtListenPort(HANDLE h, PORT_MSG *msg)
+/* Shared server-port accept: one client connection -> PENDING + conn-request
+ * message.  Used by NtListenPort AND by NtReplyWaitReceivePort on a server
+ * port (the game cannot call NtListenPort: 22H2 SSN 0x105 is outside the
+ * gate's 0..258 tree, so its listen loop uses RWRP). */
+static NTSTATUS accept_one_client(HENTRY *e, PORT_MSG *msg)
 {
-    HENTRY *e = ht_get(h);
-    LOGF("emu_NtListenPort(h=%p)", h);
-    if (!e || e->type != HT_SERVER_PORT) return STATUS_INVALID_HANDLE;
     int cfd = accept4(e->fd, NULL, NULL, SOCK_CLOEXEC);
     if (cfd < 0) return STATUS_NOT_IMPLEMENTED;
 
     u32 tag, len;
     static u8 buf[4096];
     if (recv_frame(cfd, &tag, buf, sizeof(buf), &len) < 0 || tag != TAG_CONN) {
-        LOGF("emu_NtListenPort: bad connect frame tag=%08x", tag);
+        LOGF("port accept: bad connect frame tag=%08x", tag);
         close(cfd);
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -322,15 +471,93 @@ static NTSTATUS emu_NtListenPort(HANDLE h, PORT_MSG *msg)
     if (msg) {
         fill_port_msg(msg, 10 /*LPC_CONNECTION_REQUEST*/, pid, tid, cid,
                       dl ? buf + 8 : NULL, dl);
-        LOGF("emu_NtListenPort: conn_id=%u pid=%u tid=%u dlen=%u", cid, pid, tid, dl);
+        LOGF("port accept: conn_id=%u pid=%u tid=%u dlen=%u", cid, pid, tid, dl);
     }
     return STATUS_SUCCESS;
+}
+
+/* NtListenPort(HANDLE, LPC_MESSAGE*) — accept one connection, deliver its
+ * connection-request message. Blocks until a client connects. */
+static NTSTATUS emu_NtListenPort(HANDLE h, PORT_MSG *msg)
+{
+    HENTRY *e = ht_get(h);
+    LOGF("emu_NtListenPort(h=%p)", h);
+    if (!e || e->type != HT_SERVER_PORT) return STATUS_INVALID_HANDLE;
+    return accept_one_client(e, msg);
 }
 
 /* NtAcceptConnectPort(PHANDLE, ULONG id, LPC_MESSAGE*, BOOLEAN accept, LPC_SECTION_WRITE*, LPC_SECTION_READ*) */
 static NTSTATUS emu_NtAcceptConnectPort(HANDLE *handle, ULONG id, PORT_MSG *msg, u8 accept,
                                         LPC_SECTION_WRITE *write_view, LPC_SECTION_READ *read_view)
 {
+    engine_maintain();
+    /* driver-channel poll: ACP(0x1, 0, NULL, 0, <channel page>, 4).  The
+     * game hot-polls for the anti-cheat helper's connection request; wine
+     * fixme-spams a stub here (7GB logs).  Pace the poll, and when the
+     * emulated helper client has connected to the game's emulated port,
+     * surface the connection through the channel page. */
+    if ((u64)(uintptr_t)msg < 0x10000) {
+        u32 st = 0x00000102u;                       /* STATUS_PENDING */
+        const char *e;
+        if ((e = getenv("D2_ACP_PROBE_ST")))
+            st = (u32)strtoul(e, NULL, 16);
+        int ms = 20;
+        if ((e = getenv("D2_ACP_PROBE_MS")))
+            ms = atoi(e);
+        if (ms > 0) usleep(ms * 1000);
+        static int g_surfaced = 0;
+        if (!g_surfaced && g_last_server_fd >= 0) {
+            int cfd = accept4(g_last_server_fd, NULL, NULL, SOCK_CLOEXEC);
+            if (cfd >= 0) {
+                u32 tag, len;
+                static u8 buf[4096];
+                if (recv_frame(cfd, &tag, buf, sizeof(buf), &len) >= 0 &&
+                    tag == TAG_CONN) {
+                    u32 cid = g_next_conn++;
+                    /* record the comm port so later calls find the client */
+                    pthread_mutex_lock(&g_pend_mtx);
+                    for (int i = 0; i < MAX_PENDING; i++) {
+                        if (!g_pending[i].used) {
+                            memset(&g_pending[i], 0, sizeof(g_pending[i]));
+                            g_pending[i].used = 1;
+                            g_pending[i].fd = cfd;
+                            g_pending[i].conn_id = cid;
+                            g_pending[i].pid = len >= 8 ? *(u32 *)buf : 0;
+                            g_pending[i].tid = len >= 8 ? *(u32 *)(buf + 4) : 0;
+                            g_pending[i].data_len =
+                                len > sizeof(g_pending[i].data)
+                                    ? sizeof(g_pending[i].data) : len;
+                            memcpy(g_pending[i].data, buf, g_pending[i].data_len);
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_pend_mtx);
+                    /* publish into the driver channel page: u32 cid, u32
+                     * dlen, payload (format TBD — iterate on the game's
+                     * reaction) */
+                    if (len > 2048) len = 2048;
+                    volatile u32 *pg = (volatile u32 *)0x7fff00003000;
+                    pg[0] = cid;
+                    pg[1] = len;
+                    u8 *pb = (u8 *)(pg + 2);
+                    for (u32 k = 0; k < len; k++) pb[k] = buf[k];
+                    LOGF("probe ACP: surfaced helper conn_id=%u dlen=%u", cid, len);
+                    g_surfaced = 1;
+                } else {
+                    close(cfd);
+                }
+            }
+        }
+        return (NTSTATUS)st;
+    }
+    /* wine collision (slot 0x2 = ZwAccessCheck): a real ACP has a
+     * readable LPC_MESSAGE in r8; an AccessCheck call has an
+     * ACCESS_MASK (small integer, unmapped as a pointer) there. */
+    u8 msg_probe[8];
+    if ((u64)(uintptr_t)msg < 0x10000 ||
+        !mem_peek((u64)(uintptr_t)msg, msg_probe, 8))
+        return fwd6(0x002, (u64)handle, (u64)id, (u64)msg, (u64)accept,
+                    (u64)write_view, (u64)read_view);
     /* one-shot: when the game's poll loop calls ACP with out-ptr==0x1,
      * scan the stack upward for return addresses inside the game image
      * to locate the loop call site. */
@@ -414,6 +641,9 @@ static NTSTATUS emu_NtAcceptConnectPort(HANDLE *handle, ULONG id, PORT_MSG *msg,
 
 static NTSTATUS emu_NtCompleteConnectPort(HANDLE h)
 {
+    /* NOTE: no forward — wine raw-calls this slot (wine SSN 0x9e =
+     * ZwInitiatePowerAction) with (stackptr,0,0,0) during loader init and
+     * the forwarded call crashes; SUCCESS (old behaviour) is tolerated. */
     LOGF("emu_NtCompleteConnectPort(h=%p)", h);
     return STATUS_SUCCESS;
 }
@@ -424,8 +654,18 @@ typedef struct { u32 LowPart; s32 HighPart; } LI;
 static NTSTATUS emu_NtReplyWaitReceivePort_impl(HANDLE h, ULONG *id, PORT_MSG *reply, PORT_MSG *msg, const LI *timeout)
 {
     HENTRY *e = ht_get(h);
-    if (!e || e->type != HT_COMM_PORT) {
+    if (!e) {
         LOGF("emu_NtReplyWaitReceivePort: bad handle %p", h);
+        return STATUS_INVALID_HANDLE;
+    }
+    if (e->type == HT_SERVER_PORT) {
+        /* server-side listen: block until a client connects, then deliver
+         * the connection request (NtListenPort semantics) */
+        (void)timeout;   /* connection accept is unbounded */
+        return accept_one_client(e, msg);
+    }
+    if (e->type != HT_COMM_PORT) {
+        LOGF("emu_NtReplyWaitReceivePort: unhandled handle type %d", e->type);
         return STATUS_INVALID_HANDLE;
     }
     if (reply) {
@@ -466,12 +706,18 @@ static NTSTATUS emu_NtReplyWaitReceivePort_impl(HANDLE h, ULONG *id, PORT_MSG *r
 
 static NTSTATUS emu_NtReplyWaitReceivePort(HANDLE h, ULONG *id, PORT_MSG *reply, PORT_MSG *msg)
 {
+    if (!ht_get(h))
+        return fwd5(0x00b, (u64)h, (u64)id, (u64)reply, (u64)msg,
+                    0);  /* wine slot = RWRPEx; timeout NULL = RWRP semantics */
     LOGF("emu_NtReplyWaitReceivePort(h=%p reply=%p)", h, reply);
     return emu_NtReplyWaitReceivePort_impl(h, id, reply, msg, NULL);
 }
 
 static NTSTATUS emu_NtReplyWaitReceivePortEx(HANDLE h, ULONG *id, PORT_MSG *reply, PORT_MSG *msg, const LI *timeout)
 {
+    if (!ht_get(h))
+        return fwd6(0x02b, (u64)h, (u64)id, (u64)reply, (u64)msg,
+                    (u64)timeout, 0);  /* wine: ZwRequestWaitReplyPort */
     LOGF("emu_NtReplyWaitReceivePortEx(h=%p timeout=%p)", h, timeout);
     return emu_NtReplyWaitReceivePort_impl(h, id, reply, msg, timeout);
 }
@@ -481,6 +727,13 @@ static NTSTATUS emu_NtConnectPort_impl(HANDLE *handle, UNICODE_STRING *name, voi
                                        LPC_SECTION_WRITE *write_view, LPC_SECTION_READ *read_view,
                                        ULONG *max_len, void *info, ULONG *info_len, u8 secure)
 {
+    /* wine collision (slot 0xa0 = ZwLoadDriver, 1 arg): a real connect
+     * has a sane UNICODE_STRING in rdx; a LoadDriver call has garbage. */
+    u16 us[4];
+    if ((u64)(uintptr_t)name < 0x10000 ||
+        !mem_peek((u64)(uintptr_t)name, us, 8) ||
+        us[0] > 520 || (us[0] & 1))
+        return fwd4(0x0a0, (u64)handle, (u64)name, (u64)qos, (u64)write_view);
     char name_utf8[128] = {0};
     us_to_utf8(name, name_utf8, sizeof(name_utf8));
     LOGF("emu_NtConnectPort(name='%s' secure=%u)", name_utf8, secure);
@@ -546,8 +799,9 @@ static NTSTATUS emu_NtSecureConnectPort(HANDLE *handle, UNICODE_STRING *name, vo
 static NTSTATUS emu_NtRequestWaitReplyPort(HANDLE h, PORT_MSG *in, PORT_MSG *out)
 {
     HENTRY *e = ht_get(h);
+    if (!e)
+        return fwd4(0x022, (u64)h, (u64)in, (u64)out, 0);  /* wine: ZwResetEvent */
     LOGF("emu_NtRequestWaitReplyPort(h=%p dlen=%u)", h, in ? in->DataSize : 0);
-    if (!e) return STATUS_INVALID_HANDLE;
     u32 dlen = in ? in->DataSize : 0;
     if (dlen > 4096) dlen = 4096;
     u8 outb[4104];
@@ -570,8 +824,9 @@ static NTSTATUS emu_NtRequestWaitReplyPort(HANDLE h, PORT_MSG *in, PORT_MSG *out
 static NTSTATUS emu_NtReplyPort(HANDLE h, PORT_MSG *reply)
 {
     HENTRY *e = ht_get(h);
+    if (!e)
+        return fwd4(0x00c, (u64)h, (u64)reply, 0, 0);  /* wine: ZwReplyWaitReceivePort */
     LOGF("emu_NtReplyPort(h=%p)", h);
-    if (!e) return STATUS_INVALID_HANDLE;
     if (reply) {
         u32 dlen = reply->DataSize; if (dlen > 4096) dlen = 4096;
         u8 outb[4104];
@@ -584,12 +839,16 @@ static NTSTATUS emu_NtReplyPort(HANDLE h, PORT_MSG *reply)
 
 static NTSTATUS emu_NtImpersonateClientOfPort(HANDLE h, PORT_MSG *req)
 {
+    if (!ht_get(h))
+        return fwd4(0x01f, (u64)h, (u64)req, 0, 0);  /* wine: ZwInitializeNlsFiles */
     LOGF("emu_NtImpersonateClientOfPort(h=%p)", h);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS emu_NtReadRequestData(HANDLE h, PORT_MSG *req, u32 id, void *buf, u32 len, ULONG *retlen)
 {
+    if (!ht_get(h))
+        return fwd6(0x054, (u64)h, (u64)req, id, (u64)buf, len, (u64)retlen);  /* wine: ZwReadVirtualMemory */
     LOGF("emu_NtReadRequestData(h=%p id=%u)", h, id);
     if (retlen) *retlen = 0;
     return STATUS_SUCCESS;
@@ -597,6 +856,8 @@ static NTSTATUS emu_NtReadRequestData(HANDLE h, PORT_MSG *req, u32 id, void *buf
 
 static NTSTATUS emu_NtWriteRequestData(HANDLE h, PORT_MSG *req, u32 id, void *buf, u32 len, ULONG *retlen)
 {
+    if (!ht_get(h))
+        return fwd6(0x057, (u64)h, (u64)req, id, (u64)buf, len, (u64)retlen);  /* wine: ZwWriteVirtualMemory */
     LOGF("emu_NtWriteRequestData(h=%p id=%u len=%u)", h, id, len);
     if (retlen) *retlen = len;
     return STATUS_SUCCESS;
@@ -611,6 +872,15 @@ static NTSTATUS emu_NtRegisterThreadTerminatePort(HANDLE h)
 /* ---------------- fake helper client ---------------- */
 /* After the game creates a port, connect to it as the "lsass.exe" helper so
  * the game's NtListenPort unblocks. Data payload is zeros; iterate later. */
+/* lpcemu threads must NEVER return from their start routine: the glibc
+ * thread-exit path issues SYS_exit(0), which any present or future exit
+ * tripwire would turn into a process kill (this killed runs 92-98). */
+static void park_thread(void)
+{
+    LOGF("thread parked (start routine end)");
+    for (;;)
+        syscall(SYS_pause);
+}
 static void *fake_client_thread(void *arg)
 {
     (void)arg;
@@ -620,7 +890,7 @@ static void *fake_client_thread(void *arg)
     snprintf(absname, sizeof(absname), "%s", g_last_port[0] ? g_last_port : PORT_NS_PREFIX "fixed");
     pthread_mutex_unlock(&g_pend_mtx);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return NULL;
+    if (fd < 0) park_thread();
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
@@ -630,7 +900,7 @@ static void *fake_client_thread(void *arg)
     if (connect(fd, (struct sockaddr *)&sa, alen) < 0) {
         LOGF("fake_client: connect failed errno=%d", errno);
         close(fd);
-        return NULL;
+        park_thread();
     }
     u8 out[128];
     u32 pid = 0x51514949u, tid = 0x51514950u;  /* fake helper ids */
@@ -645,7 +915,7 @@ static void *fake_client_thread(void *arg)
 }
 
 /* ---------------- syscall table hooking ---------------- */
-struct syscall_entry { const char *name; u32 ssn; void *emu; u64 orig; };
+struct syscall_entry { const char *name; u32 ssn; void *emu; u64 orig; int is_lpc; };
 /* ---------------- logging pass-through hooks --------------------------- */
 static u64 hook_orig_by_ssn(u32 ssn);
 
@@ -706,25 +976,1662 @@ static NTSTATUS wrap_NtOpenSection(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES 
     LOGF("wrap_NtOpenSection(am=%x -> %x h=%p)", am, st, h ? *h : 0);
     return st;
 }
+static NTSTATUS wrap_NtCreateFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *attr, void *iosb, void *alloc, u32 fa, u32 sh, u32 disp, u32 opt, void *ea, u32 ealen);
+
+/* ---- PE export lookup + no-arg PE call ----------------------------------
+ * Runs on game threads only (a valid wine TEB is required for PE calls).
+ * Wine maps PE sections at their RVAs, so VA = image_base + RVA. */
+static void *pe_export(const char *dllpath_suffix, const char *func, int depth)
+{
+    char path[512] = {0};
+    u64 base = 0;
+    FILE *fm = fopen("/proc/self/maps", "r");
+    if (!fm) return NULL;
+    char line[512];
+    while (fgets(line, sizeof(line), fm)) {
+        if (!strstr(line, dllpath_suffix)) continue;
+        char *sp = strchr(line, '/');
+        if (!sp) continue;
+        base = strtoull(line, NULL, 16);
+        size_t L = strlen(sp);
+        while (L && (sp[L - 1] == '\n' || sp[L - 1] == '\r' || sp[L - 1] == ' '))
+            sp[--L] = 0;
+        snprintf(path, sizeof(path), "%s", sp);
+        break;
+    }
+    fclose(fm);
+    if (!base) return NULL;
+    u8 *img = (u8 *)base;
+    u32 e_lfanew = *(u32 *)(img + 0x3c);
+    u8 *pe = img + e_lfanew;
+    u32 exp_rva = *(u32 *)(pe + 24 + 112);   /* PE32+ DataDirectory[0].VA */
+    u32 exp_sz  = *(u32 *)(pe + 24 + 116);
+    if (!exp_rva || !exp_sz) return NULL;
+    u8 *ed = img + exp_rva;
+    u32 nnames = *(u32 *)(ed + 24);
+    u32 *funcs = (u32 *)(img + *(u32 *)(ed + 28));
+    u32 *names = (u32 *)(img + *(u32 *)(ed + 32));
+    u16 *ords  = (u16 *)(img + *(u32 *)(ed + 36));
+    for (u32 i = 0; i < nnames; i++) {
+        char *nm = (char *)(img + names[i]);
+        if (strcmp(nm, func)) continue;
+        u32 rva = funcs[ords[i]];
+        if (rva >= exp_rva && rva < exp_rva + exp_sz) {
+            /* forwarder "DLL.Function" - follow it once */
+            if (depth > 0) return NULL;
+            char fwd[96];
+            snprintf(fwd, sizeof(fwd), "%s", (char *)(img + rva));
+            char *dot = strchr(fwd, '.');
+            if (!dot) return NULL;
+            *dot = 0;
+            char dll2[120];
+            snprintf(dll2, sizeof(dll2), "/%s.dll", fwd);
+            return pe_export(dll2, dot + 1, depth + 1);
+        }
+        return img + rva;
+    }
+    return NULL;
+}
+
+static int call_pe_noarg(void *fn)
+{
+    int ret;
+    /* SysV caller must provide the MS x64 shadow space and 16-alignment */
+    __asm__ volatile(
+        "movq %%rsp, %%rbx\n\t"
+        "andq $-16, %%rsp\n\t"
+        "subq $32, %%rsp\n\t"
+        "call *%%rax\n\t"
+        "movq %%rbx, %%rsp"
+        : "=a"(ret)
+        : "a"(fn)
+        : "rcx", "rdx", "r8", "r9", "r10", "r11", "rbx", "memory");
+    return ret;
+}
+
+static volatile int g_console_alloc = -1;   /* -1 untried, 0 failed, 1 ok */
+static volatile int g_in_console_alloc;
+
 static NTSTATUS wrap_NtCreateFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *attr, void *iosb, void *alloc, u32 fa, u32 sh, u32 disp, u32 opt, void *ea, u32 ealen)
 {
+    /* CONOUT$/CONIN$: the game's CRT opens \??\CONOUT$ (console output)
+     * and dies when it fails.  Wine resolves those names only for
+     * processes that OWN a console (the symlinks are added to the owning
+     * process's \??; runs 99-113).  On the first console-name open, give
+     * the process its own console via kernel32!AllocConsole (this hook
+     * runs on the game's thread, TEB valid), then let the open resolve
+     * the REAL console.  If AllocConsole fails, fall back to rewriting
+     * the name tail to NUL (run 113 got the open to succeed but the
+     * follow-up console ioctl FILE_DELETED killed it, so NUL is a
+     * band-aid only). */
+    if (attr && attr->ObjectName && attr->ObjectName->Length >= 12 &&
+        !g_in_console_alloc) {
+        u16 *b = (u16 *)attr->ObjectName->Buffer;
+        int n = attr->ObjectName->Length / 2;
+        u16 *t = b + n - 7;
+        int is_out = n >= 7 && (t[0] | 0x20) == 'c' && (t[1] | 0x20) == 'o' &&
+                     (t[2] | 0x20) == 'n' && (t[3] | 0x20) == 'o' &&
+                     (t[4] | 0x20) == 'u' && (t[5] | 0x20) == 't' && t[6] == '$';
+        int is_in = 0;
+        if (!is_out && n >= 6) {
+            u16 *c = b + n - 6;
+            is_in = (c[0] | 0x20) == 'c' && (c[1] | 0x20) == 'o' &&
+                    (c[2] | 0x20) == 'n' && (c[3] | 0x20) == 'i' &&
+                    (c[4] | 0x20) == 'n' && c[5] == '$';
+        }
+        if (is_out || is_in) {
+            if (g_console_alloc == -1) {
+                g_in_console_alloc = 1;
+                void *fn = pe_export("kernel32.dll", "AllocConsole", 0);
+                int ok = fn ? call_pe_noarg(fn) : 0;
+                g_in_console_alloc = 0;
+                g_console_alloc = ok ? 1 : 0;
+                LOGF("console: kernel32!AllocConsole=%p -> %d", fn, ok);
+            }
+            if (g_console_alloc != 1) {
+                /* fallback: replace the CONOUT$ tail with NUL in place */
+                if (is_out) {
+                    t[0] = 'N'; t[1] = 'U'; t[2] = 'L';
+                    attr->ObjectName->Length = (u16)((n - 4) * 2);
+                    LOGF("NtCreateFile: CONOUT$ -> NUL redirect (am=%x)", am);
+                } else {
+                    t[0] = 'N'; t[1] = 'U'; t[2] = 'L';
+                    attr->ObjectName->Length = (u16)((n - 3) * 2);
+                    LOGF("NtCreateFile: CONIN$ -> NUL redirect (am=%x)", am);
+                }
+            }
+            /* success: pass the original name through - the process now
+             * owns a console and \??\CONOUT$ resolves to the real device */
+        }
+    }
     NTSTATUS st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, void *, u32, u32, u32, u32, void *, u32))
                    hook_orig_by_ssn(0x55))(h, am, attr, iosb, alloc, fa, sh, disp, opt, ea, ealen);
-    /* log the file name from the object attributes */
-    const char *nm = "?";
-    if (attr && attr->ObjectName) nm = "";
-    LOGF("wrap_NtCreateFile(am=%x -> %x)", am, st);
     return st;
 }
 static NTSTATUS wrap_NtAllocateVirtualMemory(HANDLE proc, void **base, u64 zero_bits, u64 *size, u32 type, u32 prot)
 {
     NTSTATUS st = ((NTSTATUS (*)(HANDLE, void **, u64, u64 *, u32, u32))
                    hook_orig_by_ssn(0x18))(proc, base, zero_bits, size, type, prot);
-    LOGF("wrap_NtAllocVM(proc=%p base=%p sz=%lx type=%x prot=%x -> %x)%s",
-         proc, base ? *base : 0, size ? *size : 0, type, prot, st,
+    LOGF("wrap_NtAllocVM(proc=%p base=%p *base=%p sz=%lx type=%x prot=%x -> %x)%s",
+         proc, base, base ? *base : 0, size ? *size : 0, type, prot, st,
          (base && *base && (u64)*base >= 0x7fff00000000ULL && (u64)*base < 0x800000000000ULL) ? " *** HIGH BASE ***" : "");
+    if (type == 0x3000 && prot == 4 && size && *size == 0x1000 && base) {
+        u64 *q = (u64 *)base;
+        LOGF("gate-alloc-frame: base_ptr=%p [%-2]=%lx [-1]=%lx [+1]=%lx [+2]=%lx [+3]=%lx",
+             base,
+             (unsigned long)((q - 2) ? *(q - 2) : 0),
+             (q - 1) ? *(q - 1) : 0,
+             (q + 1) ? *(q + 1) : 0,
+             (q + 2) ? *(q + 2) : 0,
+             (q + 3) ? *(q + 3) : 0);
+    }
     return st;
 }
+
+/* ------------------------------------------------------------------
+ * Gate pre-install.
+ *
+ * The game's VEH syscall gate needs [0x14ae76fe0] (gate_ptr) to point
+ * at a qword whose high word passes the integrity check
+ * (hi16 | 0x1725) == 0xd77f, and the trampolines `jmp [0x14ae76fe0]`
+ * dispatch through it.  The game's own init only stores it ~11-15s
+ * after launch (and under wine its alloc wrapper's out-param read is
+ * unreliable), while dynamic dispatches happen earlier: the re-dispatch
+ * check `mov r10,[gate_ptr]; mov r10,[r10]` NULL-derefs in that window
+ * and the game storms in its VEH (or dies at +0x80d82da).
+ *
+ * The wine dispatcher derives its stack-args pointer from its own rsp
+ * (ntdll.so+0x40f0c: lea r15,[rsp+0x28] after popping the return), so
+ * an 8-byte stub `call [0x7ffe1000]; ret` entered via the patched
+ * dynamic site is ABI-exact for args 5/6 ([retslot+0x28], standard
+ * layout) as long as the trampoline xchg is NOPed (d2_combo V1 mode,
+ * which is also the only mode compatible with the init's own 8-byte
+ * stub).  We pre-install that stub on our own RWX page as soon as
+ * d2_combo's patched integrity constant (49 81 fa 7f d7 00 00) is
+ * visible at the known re-dispatch check site, so every dynamic
+ * dispatch is valid from the earliest moment.  If the game's own init
+ * later completes it simply re-points gate_ptr at its own page.
+ * Writes to game globals go through /proc/self/mem so a read-only or
+ * not-yet-decrypted page can't fault the host process. */
+#define GATE_PTR_ADDR   0x14AE76FE0ULL
+#define GATE_BASE_ADDR  0x14AE76FE8ULL
+#define GATE_FLAG_ADDR  0x14B319ACCULL
+#define CHK_SITE        (0x140000000ULL + 0x80D82E8) /* cmp r10,0xd77f */
+static const u8 GATE_CHK_PATCHED[7] = {0x49,0x81,0xFA,0x7F,0xD7,0x00,0x00};
+/* The stub must satisfy BOTH integrity constants: the original one
+ * (hi16 0x90c3 | 0x1725 == 0x97e7, sites d2_combo doesn't patch) and
+ * the patched one (0xd77f, for the D2_IMM_CALL GATE_CALL build).  The
+ * 20-byte stub's first qword hi16 is 0xca5a: 0xca5a|0x1725 == 0xd77f
+ * == 0x97e7 ✓✓.  Its leading `xchg [rsp],r15` undoes the dispatch
+ * trampoline's parking xchg (d2_combo VC mode keeps those), so the
+ * wine gate sees [rsp]=return, and stack args land at the standard
+ * [retslot+0x28] it derives from its own rsp.  Layout:
+ *   +00 4c 87 3c 24     xchg [rsp],r15      ; restore return/args
+ *   +04 eb 06           jmp +6              ; over the magic bytes
+ *   +06 5a ca           (integrity magic)
+ *   +08 90 90 90 90
+ *   +0c ff 14 25 00 10 fe 7f  call [0x7ffe1000]
+ *   +13 c3              ret                 ; r15 invariant restored */
+static const u8 GATE_STUB[20] = {
+    0x4C,0x87,0x3C,0x24, 0xEB,0x06, 0x5A,0xCA,
+    0x90,0x90,0x90,0x90,
+    0xFF,0x14,0x25,0x00,0x10,0xFE,0x7F,
+    0xC3,
+};
+
+/* V3 stub: un-parks the tail's xchg, remaps the 22H2 SSN through the
+ * 512-entry table and calls wine's dispatcher.  Out-of-range (>= 0x1d9)
+ * and unmapped (0xffff) SSNs return STATUS_INVALID_SYSTEM_SERVICE
+ * instead of reaching fn_array with a wild index.  Bytes +6/+7 are the
+ * integrity magic and are selected at install time to match the LIVE
+ * check constant at the re-dispatch site:
+ *   cmp 0xd77f (d2_combo IMM_CALL-patched) -> hi16 0xc37f (bytes 7f c3)
+ *   cmp 0x97e7 (original syscall-gadget)   -> hi16 0x90c3 (bytes c3 90)
+ * (hi16 | 0x1725 must equal the cmp constant; 0xca5a -> 0xdf7f passes
+ * NEITHER — the old V2 stub sank every dispatch.)
+ * Layout:
+ *   +00 4c 87 3c 24          xchg [rsp],r15        (un-park tail's xchg)
+ *   +04 eb 10                jmp +0x10              (over magic/pad)
+ *   +06 <magic b6> <magic b7>
+ *   +08 .. +15               pad
+ *   +16 3d d9 01 00 00       cmp eax,0x1d9          (game SSN max +1)
+ *   +1b 73 2b                jae error              (+0x48)
+ *   +1d 0f b7 04 45 <t32>    movzx eax,word [GATE_REMAP + eax*2]
+ *   +25 66 3d ff ff          cmp ax,0xffff
+ *   +29 74 1d                je error               (+0x48)
+ *   +2b ff 14 25 00 10 fe 7f call [0x7ffe1000]
+ *   +32 c3                   ret
+ *   +48 b8 1c 00 00 c0       mov eax,0xc000001c     (error)
+ *   +4d c3                   ret
+ * The 512-entry word table follows at page+0x80 (imm32 at stub+0x21). */
+static const u8 GATE_STUB_V3[0x4e] = {
+    0x4C,0x87,0x3C,0x24, 0xEB,0x10, 0x5A,0xCA,
+    0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90, 0x90,0x90,
+    0x3D,0xD9,0x01,0x00,0x00,
+    0x73,0x2B,
+    0x0F,0xB7,0x04,0x45, 0x00,0x00,0x00,0x00,   /* imm32 patched at runtime */
+    0x66,0x3D,0xFF,0xFF,
+    0x74,0x1D,
+    0xFF,0x14,0x25,0x00,0x10,0xFE,0x7F,
+    0xC3,
+    0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90,
+    0x90,0x90,0x90,0x90, 0x90,
+    0xB8,0x1C,0x00,0x00,0xC0,
+    0xC3,
+};
+
+/* Win10 22H2 (build 19045) SSN -> wine stub SSN. Generated from j00ru
+ * windows-syscalls x64/nt.csv (22H2 column) against wine PE ntdll stub
+ * order (mov r10,rcx; mov eax,N at stub+3, export-mapped). 0xFFFF = no
+ * wine stub.  NOTE: install_engine() overwrites this table in the engine
+ * page with a pure IDENTITY map at runtime — the game resolves live wine
+ * SSNs at init and dispatches them directly, so any translation corrupts
+ * init.  The table below is kept only as the reference 19045->wine map
+ * (0x9e->0x73 NtCompleteConnectPort, 0xa0->0x74 NtConnectPort,
+ * 0xb8->0x81 NtCreatePort). */
+static const unsigned short GATE_REMAP[512] = {
+    0x0000,0x0001,0x0002,0x0003,0x0004,0x0005,0x0006,0x0007,
+    0x0008,0x0009,0x000A,0x000B,0x000C,0x000D,0x000E,0x000F,
+    0x0010,0x0011,0x0012,0x0013,0x0014,0x0015,0x0016,0x0017,
+    0x0018,0x0019,0x001A,0x001B,0x001C,0x001D,0x001E,0x001F,
+    0x0020,0x0021,0x0022,0x0023,0x0024,0x0025,0x0026,0x0027,
+    0x0028,0x0029,0x002A,0x002B,0x002C,0x002D,0x002E,0x002F,
+    0x0030,0x0031,0x0032,0x0033,0x0034,0x0035,0x0036,0x0037,
+    0x0038,0x0039,0x003A,0x003B,0x003C,0x003D,0x003E,0x003F,
+    0x0040,0x0041,0x0042,0x0043,0x0044,0x0045,0x0046,0x0047,
+    0x0048,0x0049,0x004A,0x004B,0x004C,0x004D,0x004E,0x004F,
+    0x0050,0x0051,0x0052,0x0053,0x0054,0x0055,0x0056,0x0057,
+    0x0058,0x0059,0x005A,0x005B,0x005C,0x005D,0x005E,0x005F,
+    0x0060,0x0061,0x0062,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x0063,0xFFFF,0x0065,0x0066,
+    0x0067,0x0068,0x0069,0xFFFF,0xFFFF,0x006A,0x006B,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x006C,0x006D,
+    0xFFFF,0xFFFF,0x006E,0x006F,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0x0070,0xFFFF,0x0071,0xFFFF,0x0072,0x0073,0xFFFF,
+    0x0074,0x0075,0x0076,0xFFFF,0xFFFF,0xFFFF,0x00A6,0x0077,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x0078,0x0079,0xFFFF,
+    0x007A,0x007B,0x007C,0x007D,0x007E,0x007F,0x0080,0xFFFF,
+    0x0081,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x0082,
+    0x0083,0x0084,0x0085,0x0086,0xFFFF,0x0087,0xFFFF,0x0088,
+    0xFFFF,0x0089,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x008A,0x008B,
+    0x008C,0xFFFF,0xFFFF,0x008D,0x008E,0xFFFF,0xFFFF,0x008F,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x0090,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x0091,0xFFFF,0x0092,
+    0xFFFF,0x0093,0x0094,0x0095,0x0096,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0x0097,0x0098,0xFFFF,0xFFFF,0xFFFF,
+    0x0099,0x009A,0x009B,0xFFFF,0x009C,0x009D,0xFFFF,0xFFFF,
+    0x009E,0xFFFF,0x009F,0xFFFF,0xFFFF,0x00A0,0x00A1,0xFFFF,
+    0x00A2,0x00A3,0x00A4,0x00A5,0xFFFF,0xFFFF,0x00A7,0x00A8,
+    0x00A9,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x00AA,0xFFFF,0xFFFF,
+    0x00AB,0xFFFF,0x00AC,0x00AD,0xFFFF,0xFFFF,0xFFFF,0x00AE,
+    0x00AF,0x00B0,0x00B1,0x00B2,0x00B3,0x00B4,0xFFFF,0xFFFF,
+    0xFFFF,0x00B5,0xFFFF,0xFFFF,0x00B6,0xFFFF,0x00B7,0x00B8,
+    0x00B9,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0x00BA,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x00BB,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x00BC,0xFFFF,0x00BD,0x00BE,
+    0x00BF,0xFFFF,0xFFFF,0x00C0,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0x00C1,0xFFFF,0x00C2,0x00C3,0x00C4,0x00C5,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x00C6,0xFFFF,0x00C7,0x00C8,
+    0x00C9,0x00CA,0x00CB,0x00CC,0xFFFF,0xFFFF,0x00CD,0x00CE,
+    0x00CF,0x00D0,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x00D1,
+    0x00D2,0xFFFF,0x00D3,0x00D4,0x00D5,0xFFFF,0x00D6,0xFFFF,
+    0xFFFF,0xFFFF,0x00D7,0x00D8,0x00D9,0x00DA,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0x00DB,0xFFFF,0x00DC,0xFFFF,0xFFFF,0x00DD,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x00DE,0x00DF,0xFFFF,
+    0x00E0,0x00E1,0xFFFF,0x00E2,0xFFFF,0xFFFF,0xFFFF,0x00E3,
+    0xFFFF,0x00E4,0x00E5,0xFFFF,0xFFFF,0x00E6,0xFFFF,0xFFFF,
+    0x00E7,0xFFFF,0x00E8,0x00E9,0x00EA,0x00EB,0xFFFF,0xFFFF,
+    0xFFFF,0x00EC,0xFFFF,0xFFFF,0x00ED,0xFFFF,0x00EE,0x00EF,
+    0xFFFF,0xFFFF,0x00F0,0xFFFF,0x00F1,0xFFFF,0x00F2,0xFFFF,
+    0x00F3,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0x00F4,0x00F5,0x00F6,
+    0xFFFF,0x00F7,0x00F8,0xFFFF,0xFFFF,0x00F9,0xFFFF,0xFFFF,
+    0x00FA,0x00FB,0xFFFF,0xFFFF,0x00FC,0x00FD,0x00FE,0xFFFF,
+    0xFFFF,0xFFFF,0x00FF,0x0100,0x0101,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+    0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+};
+
+static int mem_poke(u64 addr, const void *buf, size_t len)
+{
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/self/mem");
+    int fd = open(p, O_RDWR);
+    if (fd < 0) return -1;
+    ssize_t n = pwrite(fd, buf, len, (off_t)addr);
+    close(fd);
+    return n == (ssize_t)len ? 0 : -1;
+}
+
+/* ---- engine slot maintenance (see install_engine) ----
+ * KUSD in the game process is a READ-ONLY SHARED mapping of a wineserver
+ * tmpfs file (7ffe0000-7ffe1000 r--s tmpmap-*): /proc/self/mem pwrite
+ * fails EIO on it, and wine replaces the preloader's initial writable
+ * placeholder with this shared page after our constructor runs — wiping
+ * any early install.  Writes must escalate in-process:
+ *   1. direct memcpy (works if the mapping is writable)
+ *   2. mprotect RW + direct memcpy (works if VM_MAYWRITE is set)
+ *   3. MAP_FIXED private anon replacement, contents preserved (always
+ *      works; freezes wineserver's KUSD time updates in this process) */
+#define ENGINE_SLOT     0x7ffe0100ULL
+static volatile u64 g_engine_page;   /* page base; 0 = not installed */
+
+static int slot_write(u64 addr, u64 val)
+{
+    volatile u64 *p = (volatile u64 *)(uintptr_t)addr;
+    /* 1. direct (SIGSEGV-guarded: r--s shared page faults -> -1) */
+    if (direct_poke(addr, &val, 8) == 0 && *p == val) return 0;
+    /* 2. mprotect + direct */
+    if (mprotect((void *)(uintptr_t)(addr & ~0xfffULL), 0x1000,
+                 PROT_READ | PROT_WRITE) == 0) {
+        if (direct_poke(addr, &val, 8) == 0 && *p == val) return 0;
+    }
+    /* 3. MAP_FIXED private replacement, contents preserved */
+    u8 saved[0x1000];
+    u64 base = addr & ~0xfffULL;
+    if (direct_peek(base, saved, sizeof(saved)) != 0) return -1;
+    if (mmap((void *)(uintptr_t)base, 0x1000,
+             PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        return -1;
+    memcpy((void *)(uintptr_t)base, saved, sizeof(saved));
+    *(volatile u64 *)(uintptr_t)addr = val;
+    if (*(volatile u64 *)(uintptr_t)addr == val) return 0;
+    return -1;
+}
+
+static int engine_slot_write(u64 val)
+{
+    return slot_write(ENGINE_SLOT, val);
+}
+
+/* ---- dispatcher thunk at [0x7ffe1000] ----
+ * Wine's PE ntdll syscall stubs end in `call QWORD [0x7ffe1000]`
+ * (KUSD+0x1000, per-process anon rw page; the stub fast path tests
+ * KUSD+0x308 bit0 first).  The game's engine occupies this same slot
+ * on Windows: its gadget chains do `mov r10,rcx; call [0x7ffe1000]`
+ * with eax = 22H2 SSN and Windows args — ABI-identical to wine's stub
+ * slow path.  Under wine the slot holds wine's own dispatcher, which
+ * misreads game SSNs; the game's alloc wrapper then fails (eax<0 ->
+ * rax=0), gate_ptr never stores, and the first dynamic dispatch
+ * NULL-derefs at +0x80D82DA (the crash.txt signature).
+ *
+ * The thunk: save wine's dispatcher, remap eax through GATE_REMAP and
+ * tail-jmp to it.  Callers are separated by RETURN ADDRESS: inside the
+ * PE ntdll.dll mapping -> wine's own stub (pass unremapped); inside
+ * the engine page -> the V3 stub's internal call, already remapped
+ * (pass unremapped — else double remap); anything else -> game code
+ * (gate-page trampolines, gadget chains, dynamic dispatch) -> remap.
+ * Out-of-range (>= 0x1d9) and unmapped (0xffff) SSNs return
+ * STATUS_INVALID_SYSTEM_SERVICE without touching wine's dispatcher. */
+#define TDT_SLOT     0x7ffe1000ULL
+#define TDT_CODE     0x500
+#define TDT_ORIG     0x6a0
+#define TDT_NLO      0x6a8
+#define TDT_NHI      0x6b0
+#define TDT_WLO      0x6b8   /* win32u.dll PE extent (win32k syscall stubs) */
+#define TDT_WHI      0x6c0
+#define TDT_OKCNT    0x6c8
+#define TDT_FAILCNT  0x6d0
+#define TDT_LASTSSN  0x6d8
+#define TDT_FAKECNT  0x6e0
+#define TDT_SPINOK   0x6e8   /* 64-byte bitmap, 512 SSN bits (D2_SPINOK) */
+#define TDT_FWDCNT   0x730   /* dispatches forwarded unchanged (SSN>=0x1d9) */
+#define TDT_DENYCNT  0x738   /* sweep self-destruct denies (0x2c/0x2d c0000005) */
+#define TDT_BADSSNCNT 0x740  /* gate calls with garbage eax (>=0x10000) refused */
+/* CODE sits at 0x500: the thunk grew to 0x105 bytes (terminate guard +
+ * BADSSN garbage-eax check) and 0x500+0x105 = 0x605 stays below the TDT
+ * slots at 0x6a0 and the FAKECNT/SPINOK memset at 0x6e0 (run 82: an
+ * overlap zeroed the FAIL path's ret -> silent death). */
+/* diagnostics (engine mapping is 4 pages; all sub-4GB abs32-reachable):
+ * per-orig-SSN dispatch counters, fail-path counters and last rcx/rdx —
+ * written by the thunk itself at build time (never hot-patched). */
+#define TDT_DIAGCNT  0x1000  /* u32[512]: shift-path dispatches per SSN */
+#define TDT_DIAGFAIL 0x1800  /* u32[512]: .fail entries per SSN */
+#define TDT_DIAGRCX  0x2000  /* u64[512]: last rcx per SSN */
+#define TDT_DIAGRDX  0x3000  /* u64[512]: last rdx per SSN */
+static volatile int g_thunk_installed;
+
+static int install_dispatcher_thunk(u8 *pg)
+{
+    u64 orig = 0;
+    if (!mem_peek(TDT_SLOT, &orig, 8) || !orig) {
+        LOGF("dthunk: [0x7ffe1000] not ready (peek fail or 0)");
+        return -1;
+    }
+    /* PE ntdll.dll extent (stub slow-path return addresses).  Wine maps
+     * the PE headers file-backed but the TEXT as a contiguous ANON r-x
+     * segment right after (no path in maps), so extend hi across
+     * contiguous pathless mappings. */
+    u64 nlo = ~0ULL, nhi = 0;
+    FILE *fm = fopen("/proc/self/maps", "r");
+    char line[512];
+    int seen_ntdll_pe = 0;
+    while (fm && fgets(line, sizeof(line), fm)) {
+        u64 a, b;
+        if (sscanf(line, "%lx-%lx", &a, &b) != 2) continue;
+        if (!seen_ntdll_pe) {
+            if (!strstr(line, "/ntdll.dll")) continue;
+            nlo = a; nhi = b; seen_ntdll_pe = 1;
+            continue;
+        }
+        /* extend across contiguous pathless (anon) mappings */
+        if (a == nhi && !strchr(line, '/')) { nhi = b; continue; }
+        if (a > nhi) break;   /* gap: PE region fully covered */
+    }
+    if (fm) fclose(fm);
+    if (nlo >= nhi) {
+        LOGF("dthunk: no PE ntdll.dll mapping found");
+        return -1;
+    }
+    /* win32u.dll PE extent: its syscall stubs (win32k SSNs 0x1000+,
+     * e.g. 0x147a during user32 init) take the SAME [0x7ffe1000] slow
+     * path, and their return addresses are inside win32u — run 74
+     * crashed user32 init because only ntdll rets were accepted. */
+    u64 wlo = ~0ULL, whi = 0;
+    fm = fopen("/proc/self/maps", "r");
+    int seen_win32u_pe = 0;
+    while (fm && fgets(line, sizeof(line), fm)) {
+        u64 a, b;
+        if (sscanf(line, "%lx-%lx", &a, &b) != 2) continue;
+        if (!seen_win32u_pe) {
+            if (!strstr(line, "/win32u.dll")) continue;
+            wlo = a; whi = b; seen_win32u_pe = 1;
+            continue;
+        }
+        if (a == whi && !strchr(line, '/')) { whi = b; continue; }
+        if (a > whi) break;
+    }
+    if (fm) fclose(fm);
+    if (wlo >= whi)
+        LOGF("dthunk: no PE win32u.dll mapping found (win32k rets will fwd)");
+    u8 *t = pg + TDT_CODE;
+    {
+        /* Filter by return address: inside the PE ntdll = wine's own
+         * stub slow path, standard ABI, dispatch untouched.  Anything
+         * else (gadget direct call, gate trampoline) = game origin: the
+         * game's engine pops one stack slot before reading args 5/6
+         * (its wrappers store type/protect one slot low, e.g. the gate
+         * alloc keeps type at [wr_rsp-0x38], protect at -0x30), so drop
+         * our return address — wine's dispatcher then reads arg5 at
+         * entry+0x28 exactly where the game's engine would.  Without
+         * the drop every 5/6-arg game syscall reads shifted garbage:
+         * the gate-page alloc got protect=0x3000 (INVALID_PARAMETER),
+         * the RX protect a garbage &oldprot -> AV -> terminate storm.
+         *
+         * Shift path also records per-SSN diagnostics (attempt counter,
+         * last rcx/rdx, fail counter — see TDT_DIAG*), and consults the
+         * D2_SPINOK bitmap: a listed SSN returns STATUS_SUCCESS without
+         * dispatching (experiment: unstick the 0x6c/0x0 wait loops).
+         * r11d holds the orig SSN (volatile, syscall clobbers it anyway);
+         * rax is scratch until the remap re-derives it; r10 (syscall
+         * arg1) and all callee-saved regs are untouched. */
+        /* Encoding verified against the PE ntdll stub: `call qword
+         * ds:0x7ffe1000` (slow path) — entered by CALL with the stub's
+         * ret on top, eax=SSN, r10=arg0.  The .pass path restores
+         * eax=SSN and jmps [ORIG] with the stub's ret back on top —
+         * byte-identical to the stub calling the dispatcher directly.
+         * .pass fires when the ret is inside PE ntdll OR PE win32u
+         * (win32k SSNs 0x1000+ dispatch through the same slot; run 74
+         * killed user32 init rejecting SSN 0x147a).  .shift (any other
+         * caller = game engine) records diagnostics and consults the
+         * D2_SPINOK bitmap (listed SSN -> fake STATUS_SUCCESS); SSNs
+         * under 0x1d9 go through the identity remap table; 0x1d9..
+         * 0xffff is FORWARDED UNCHANGED to [ORIG] (.fwd, counted in
+         * FWDCNT) — never fabricate errors for plausible win32k SSNs
+         * (run 74: .fail indexed DIAGFAIL with SSN 0x147a past the
+         * mapping).  Garbage eax (>= 0x10000 — a stale NTSTATUS the
+         * game carries into a non-syscall gate call) is REFUSED via
+         * .badssn: STATUS_INVALID_SYSTEM_SERVICE without dispatching
+         * (run 118: forwarding 0xc0000027 sent wine's dispatcher wild,
+         * infinite rip=page+0x53 fault storm).
+         * .fail only fires for unmapped game SSNs (<0x1d9, table says
+         * 0xffff) and returns STATUS_INVALID_SYSTEM_SERVICE.
+         * r11 is scratch on the syscall ABI; r10 untouched.  Every
+         * rip-relative disp below is patched at its exact position
+         * (disp = start + opcode bytes; rel end = insn end). */
+                static const u8 code[] = {
+            0x3D, 0x2C, 0, 0, 0,              /* 0x00 cmp eax,0x2c */
+            0x74, 0x0F,                       /* 0x05 je TERMP */
+            0x3D, 0x2D, 0, 0, 0,              /* 0x07 cmp eax,0x2d */
+            0x75, 0x23,                       /* 0x0c jne OK0 */
+            0x49, 0x83, 0xFA, 0xFE,           /* 0x0e cmp r10,-2 */
+            0x75, 0x1D,                       /* 0x12 jne OK0 */
+            0xEB, 0x06,                       /* 0x14 jmp CODECHK */
+            0x49, 0x83, 0xFA, 0xFF,           /* 0x16 TERMP: cmp r10,-1 */
+            0x75, 0x15,                       /* 0x1a jne OK0 */
+            0x90, 0x90, 0x90, 0x90,           /* 0x1c CODECHK: (code check
+                                                 removed — deny any code) */
+            0x90, 0x90, 0x90, 0x90,           /* 0x20 */
+            0xF0, 0xFF, 0x05, 0, 0, 0, 0,     /* 0x24 DENY: lock inc dword [rip+DENYCNT] */
+            0xB8, 0x22, 0, 0, 0xC0,           /* 0x2b mov eax,0xc0000022 */
+            0xC3,                             /* 0x30 ret (deny sweep terminate) */
+            0x50,                             /* 0x31 OK0: push rax */
+            0x4C, 0x8B, 0x5C, 0x24, 0x08,     /* 0x32 mov r11,[rsp+8] */
+            0x4D, 0x3B, 0x1D, 0, 0, 0, 0,     /* 0x37 cmp r11,[rip+NLO] */
+            0x72, 0x0B,                       /* 0x3e jb WCHK */
+            0x4D, 0x3B, 0x1D, 0, 0, 0, 0,     /* 0x40 cmp r11,[rip+NHI] */
+            0x73, 0x14,                       /* 0x47 jb PASS (in ntdll) */
+            0xEB, 0x19,                       /* 0x49 jmp SHIFT */
+            0x4D, 0x3B, 0x1D, 0, 0, 0, 0,     /* 0x4b WCHK: cmp r11,[rip+WLO] */
+            0x72, 0x10,                       /* 0x52 jb SHIFT */
+            0x4D, 0x3B, 0x1D, 0, 0, 0, 0,     /* 0x54 cmp r11,[rip+WHI] */
+            0x73, 0x07,                       /* 0x5b jae SHIFT */
+            0x58,                             /* 0x5d PASS: pop rax */
+            0xFF, 0x25, 0, 0, 0, 0,           /* 0x5e jmp [rip+ORIG] */
+            0x58,                             /* 0x64 SHIFT: pop rax */
+            0x89, 0x05, 0, 0, 0, 0,           /* 0x65 mov [rip+LASTSSN],eax */
+            0x41, 0x89, 0xC3,                 /* 0x6b mov r11d,eax */
+            0x3D, 0xD9, 0x01, 0, 0,           /* 0x6e cmp eax,0x1d9 */
+            0x73, 0x7B,                       /* 0x73 jae BADSSN (0xf0) */
+            0x42, 0xFF, 0x04, 0x9D, 0, 0, 0, 0,/* 0x75 inc dword [DIAGCNT+r11*4] */
+            0xB8, 0, 0, 0, 0,                 /* 0x7d mov eax,DIAGRCX */
+            0x4A, 0x89, 0x0C, 0xD8,           /* 0x82 mov [rax+r11*8],rcx */
+            0xB8, 0, 0, 0, 0,                 /* 0x86 mov eax,DIAGRDX */
+            0x4A, 0x89, 0x14, 0xD8,           /* 0x8b mov [rax+r11*8],rdx */
+            0x44, 0x0F, 0xA3, 0x1C, 0x25, 0, 0, 0, 0,/* 0x8f bt dword [SPINOK],r11d */
+            0x73, 0x0A,                       /* 0x98 jae REM (not in spinok) */
+            0xF0, 0xFF, 0x05, 0, 0, 0, 0,     /* 0x9a FAKEOK: lock inc dword [rip+FAKECNT] */
+            0x31, 0xC0,                       /* 0xa1 xor eax,eax */
+            0xC3,                             /* 0xa3 ret (fake STATUS_SUCCESS) */
+            0x42, 0x0F, 0xB7, 0x04, 0x5D, 0, 0, 0, 0,/* 0xa4 REM: movzx eax,word[TAB+r11*2] */
+            0x66, 0x3D, 0xFF, 0xFF,           /* 0xad cmp ax,0xffff */
+            0x74, 0x1C,                       /* 0xb1 je FAIL (unmapped game ssn) */
+            0xF0, 0x48, 0xFF, 0x05, 0, 0, 0, 0,/* 0xb3 lock inc qword [rip+OKCNT] */
+            0xFF, 0x25, 0, 0, 0, 0,           /* 0xbb jmp [rip+ORIG] */
+            0xF0, 0x48, 0xFF, 0x05, 0, 0, 0, 0,/* 0xc1 FWD: lock inc qword [rip+FWDCNT] */
+            0xFF, 0x25, 0, 0, 0, 0,           /* 0xc9 jmp [rip+ORIG] */
+            0xF0, 0x48, 0xFF, 0x05, 0, 0, 0, 0,/* 0xcf FAIL: lock inc qword [rip+FAILCNT] */
+            0x42, 0xFF, 0x04, 0x9D, 0, 0, 0, 0,/* 0xd7 inc dword [DIAGFAIL+r11*4] */
+            0xB8, 0x1C, 0, 0, 0xC0,           /* 0xdf mov eax,0xc000001c */
+            0xC3,                             /* 0xe4 ret */
+            0x90, 0x90, 0x90, 0x90, 0x90,     /* 0xe5 pad to 0xf0 (run 119:
+                                                 block appended at 0xe5 while
+                                                 jae/disp targeted 0xf0 — the
+                                                 jae landed on the lock-inc's
+                                                 zero disp32 = add [rax],al
+                                                 with the SSN in rax -> 100M
+                                                 faults/s at addr=ssn) */
+            0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90,
+            0x3D, 0, 0x01, 0, 0,              /* 0xf0 BADSSN: cmp eax,0x10000 */
+            0x72, 0xCA,                       /* 0xf5 jb FWD (plausible win32k) */
+            0xF0, 0x48, 0xFF, 0x05, 0, 0, 0, 0,/* 0xf7 lock inc qword [rip+BADSSNCNT] */
+            0xB8, 0x1C, 0, 0, 0xC0,           /* 0xff mov eax,0xc000001c */
+            0xC3,                             /* 0x104 ret (garbage eax -> clean error) */
+        };
+
+        memcpy(t, code, sizeof(code));
+        u32 tab = (u32)(u64)(pg + 0x80);
+        memcpy(t + 0xa9, &tab, 4);
+        /* rip-relative data slots: disp at start+opcode bytes; rel end = insn end */
+        u32 r;
+        r = (u32)((u64)pg + TDT_DENYCNT - ((u64)pg + TDT_CODE + 0x2b));
+        memcpy(t + 0x27, &r, 4);
+        r = (u32)((u64)pg + TDT_NLO - ((u64)pg + TDT_CODE + 0x3e));
+        memcpy(t + 0x3a, &r, 4);
+        r = (u32)((u64)pg + TDT_NHI - ((u64)pg + TDT_CODE + 0x47));
+        memcpy(t + 0x43, &r, 4);
+        r = (u32)((u64)pg + TDT_WLO - ((u64)pg + TDT_CODE + 0x52));
+        memcpy(t + 0x4e, &r, 4);
+        r = (u32)((u64)pg + TDT_WHI - ((u64)pg + TDT_CODE + 0x5b));
+        memcpy(t + 0x57, &r, 4);
+        r = (u32)((u64)pg + TDT_ORIG - ((u64)pg + TDT_CODE + 0x64));
+        memcpy(t + 0x60, &r, 4);
+        r = (u32)((u64)pg + TDT_LASTSSN - ((u64)pg + TDT_CODE + 0x6b));
+        memcpy(t + 0x67, &r, 4);
+        r = (u32)((u64)pg + TDT_FAKECNT - ((u64)pg + TDT_CODE + 0xa1));
+        memcpy(t + 0x9d, &r, 4);
+        r = (u32)((u64)pg + TDT_OKCNT - ((u64)pg + TDT_CODE + 0xbb));
+        memcpy(t + 0xb7, &r, 4);
+        r = (u32)((u64)pg + TDT_ORIG - ((u64)pg + TDT_CODE + 0xc1));
+        memcpy(t + 0xbd, &r, 4);
+        r = (u32)((u64)pg + TDT_FWDCNT - ((u64)pg + TDT_CODE + 0xc9));
+        memcpy(t + 0xc5, &r, 4);
+        r = (u32)((u64)pg + TDT_ORIG - ((u64)pg + TDT_CODE + 0xcf));
+        memcpy(t + 0xcb, &r, 4);
+        r = (u32)((u64)pg + TDT_FAILCNT - ((u64)pg + TDT_CODE + 0xd7));
+        memcpy(t + 0xd3, &r, 4);
+        r = (u32)((u64)pg + TDT_BADSSNCNT - ((u64)pg + TDT_CODE + 0xff));
+        memcpy(t + 0xfb, &r, 4);
+        /* abs32 data bases (sub-4GB engine mapping) */
+        u32 a;
+        a = (u32)(u64)(pg + TDT_DIAGCNT);
+        memcpy(t + 0x79, &a, 4);
+        a = (u32)(u64)(pg + TDT_DIAGRCX);
+        memcpy(t + 0x7e, &a, 4);
+        a = (u32)(u64)(pg + TDT_DIAGRDX);
+        memcpy(t + 0x87, &a, 4);
+        a = (u32)(u64)(pg + TDT_SPINOK);
+        memcpy(t + 0x94, &a, 4);
+        a = (u32)(u64)(pg + TDT_DIAGFAIL);
+        memcpy(t + 0xdb, &a, 4);
+        /* D2_SPINOK=6c,0,...: comma list of game SSNs (hex) whose
+         * game-origin dispatches return STATUS_SUCCESS un-dispatched. */
+        {
+            memset(pg + TDT_FAKECNT, 0, 0x60);   /* fakecnt + bitmap */
+            const char *sk = getenv("D2_SPINOK");
+            if (sk && sk[0]) {
+                char sbuf[128];
+                snprintf(sbuf, sizeof(sbuf), "%s", sk);
+                int nb = 0;
+                for (char *tok = strtok(sbuf, ","); tok && nb < 32;
+                     tok = strtok(NULL, ",")) {
+                    u32 v = (u32)strtoul(tok, NULL, 16);
+                    if (v < 512) {
+                        *(u32 *)(pg + TDT_SPINOK + 4 * (v >> 5)) |= 1u << (v & 31);
+                        nb++;
+                    }
+                }
+                LOGF("dthunk: D2_SPINOK='%s' -> %d SSNs fake-success", sk, nb);
+            }
+        }
+    }
+    *(u64 *)(pg + TDT_ORIG) = orig;
+    *(u64 *)(pg + TDT_NLO)  = nlo;
+    *(u64 *)(pg + TDT_NHI)  = nhi;
+    *(u64 *)(pg + TDT_WLO)  = wlo;
+    *(u64 *)(pg + TDT_WHI)  = whi;
+    memset(pg + 0x1000, 0, 0x3000);   /* TDT_DIAG* + TDT_FAKECNT + TDT_SPINOK */
+    *(u64 *)(pg + TDT_OKCNT) = 0;
+    *(u64 *)(pg + TDT_FAILCNT) = 0;
+    *(u64 *)(pg + TDT_LASTSSN) = 0xffffffffffffffffULL;
+    /* V3 stub ABI fix: its internal `call [0x7ffe1000]` (+0x2b) pushed a
+     * second return, shifting stack args (5th/6th) by 8 for wine's
+     * dispatcher — 6-arg syscalls (NtAllocateVirtualMemory, the gate
+     * alloc!) read garbage.  Redirect the V3's tail through the saved
+     * original dispatcher with a plain jmp (no push): tail-jmp keeps
+     * eax=remapped SSN, r10=rcx and the caller's frame byte-exact. */
+    {
+        u8 *v3call = pg + 0x2b;
+        static const u8 expect[7] = {0xFF,0x14,0x25,0x00,0x10,0xFE,0x7F};
+        if (memcmp(v3call, expect, 7) == 0) {
+            u8 patch[7] = {0xFF,0x25,0,0,0,0,0x90};   /* jmp [rip+d]; nop */
+            /* jmp is 6 bytes at v3call: rip-after = v3call+6 = pg+0x31.
+             * Target = the terminate guard block at pg+0x480 (which
+             * tail-jmps [ORIG] for every non-deny dispatch). */
+            u32 rel = (u32)(0x480 - 0x31);
+            memcpy(patch + 2, &rel, 4);
+            memcpy(v3call, patch, 7);
+            LOGF("dthunk: V3+0x2b call [0x7ffe1000] -> jmp [page+480] guard (deny 2c/2d c0000005)");
+        } else {
+            LOGF("dthunk: V3+0x2b bytes unexpected (%02x%02x%02x) — not patched",
+                 v3call[0], v3call[1], v3call[2]);
+        }
+    }
+    int rv = slot_write(TDT_SLOT, (u64)(pg + TDT_CODE));
+    u64 back = 0;
+    mem_peek(TDT_SLOT, &back, 8);
+    LOGF("dthunk: orig=%lx ntdll=[%lx,%lx) win32u=[%lx,%lx) slot -> %lx (rv=%d back=%lx)",
+         orig, nlo, nhi, wlo, whi, (u64)(pg + TDT_CODE), rv, back);
+    return rv;
+}
+
+static void engine_maintain(void)
+{
+    u64 page = g_engine_page;
+    if (!page) return;
+    u64 now = 0;
+    if (!mem_peek(ENGINE_SLOT, &now, 8)) return;
+    if (now == page + 0x16) return;
+    static volatile int churn;
+    int n = __sync_add_and_fetch(&churn, 1);
+    int rv = engine_slot_write(page + 0x16);
+    if (n < 40 || (n & 1023) == 0)
+        LOGF("engine_maintain #%d: slot %lx -> repoke rv=%d", n, now, rv);
+}
+
+/* ---- ntdll PE self-destruct neutering (D2_NOPBREAK=1) ----
+ * The game's tamper response spawns a CreateRemoteThread-style thread at
+ * ntdll!DbgUiRemoteBreakin (PE x86_64-windows/ntdll.dll RVA 0x10dcc).
+ * That thread reads PEB->BeingDebugged — the game sets it to 0x1e itself
+ * as a canary — and on nonzero calls DbgBreakPoint (int3, RVA 0x10df0):
+ *   14010dd9  80 78 02 00        cmpb $0,0x2(%rax)   (PEB->BeingDebugged)
+ *   14010ddd  74 05              je  +5
+ *   14010ddf  e8 0c 00 00 00     call DbgBreakPoint  <-- NOP these 5
+ *   14010de4  31 c9 / e8 ...    xor ecx,ecx; call RtlExitUserThread
+ * NOPing the call lets the breakin thread exit harmlessly, so the tamper
+ * sweep's OTHER effects (slot churn, thread kills) become observable. */
+static void nopbreak_patch(void)
+{
+    if (!getenv("D2_NOPBREAK")) return;
+    unsigned long bases[4];
+    size_t nbases = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    int seen;
+    for (seen = 0; f && fgets(line, sizeof(line), f); ) {
+        if (!strstr(line, "ntdll.dll")) continue;
+        if (++seen <= 3) LOGF("nopbreak: maps ntdll line: %.*s", (int)strcspn(line, "\n"), line);
+        if (nbases < sizeof(bases)/sizeof(bases[0])) {
+            unsigned long b = strtoul(line, NULL, 16);
+            u16 mz = 0;
+            if (b && mem_peek(b, &mz, 2) && mz == 0x5A4D) bases[nbases++] = b;
+        }
+    }
+    if (f) fclose(f);
+    /* wine maps the builtin PE ntdll headers at a fixed page; add fixed
+     * candidates in case the maps scan came up empty */
+    {
+        static const unsigned long cands[] = { 0x6ffffff30000UL, 0x6ffffff31000UL };
+        for (size_t i = 0; i < sizeof(cands)/sizeof(cands[0]) && nbases < sizeof(bases)/sizeof(bases[0]); i++) {
+            u16 mz = 0;
+            if (mem_peek(cands[i], &mz, 2) && mz == 0x5A4D) {
+                int dup = 0;
+                for (size_t k = 0; k < nbases; k++) if (bases[k] == cands[i]) dup = 1;
+                if (!dup) bases[nbases++] = cands[i];
+            }
+        }
+    }
+    if (!nbases) { LOGF("nopbreak: PE ntdll not found (no maps hit, fixed cands MZ-fail)"); return; }
+    for (size_t bi = 0; bi < nbases; bi++) {
+        unsigned long base = bases[bi];
+        u64 site = base + 0x10ddf;
+        u8 cur[5] = {0};
+        /* /proc/self/mem reads fail EIO on disk-backed pages inside the
+         * game process — verify and patch via guarded direct access */
+        if (direct_peek(site, cur, 5) != 0) { LOGF("nopbreak: direct peek failed at %lx", site); continue; }
+        static const u8 want[5] = { 0xE8, 0x0C, 0x00, 0x00, 0x00 };
+        static const u8 nops[5] = { 0x90, 0x90, 0x90, 0x90, 0x90 };
+        if (!memcmp(cur, nops, 5)) { LOGF("nopbreak: already NOPed at %lx", site); return; }
+        /* verify the target is really the 64-bit DbgUiRemoteBreakin: int3;
+         * ret must sit at +0x11 (DbgBreakPoint) */
+        u8 bp[2] = {0};
+        direct_peek(base + 0x10df0, bp, 2);
+        if (bp[0] != 0xCC || bp[1] != 0xC3) {
+            LOGF("nopbreak: candidate %lx rejected (DbgBreakPoint %02x %02x != cc c3)",
+                 base, bp[0], bp[1]);
+            continue;
+        }
+        if (memcmp(cur, want, 5)) {
+            LOGF("nopbreak: unexpected bytes at %lx: %02x %02x %02x %02x %02x — skipping",
+                 site, cur[0], cur[1], cur[2], cur[3], cur[4]);
+            continue;
+        }
+        /* the site lives in the anon .text page (RVA 0x10000-0x11000);
+         * make it writable, patch, restore execute */
+        if (mprotect((void *)(base + 0x10000), 0x1000,
+                     PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            LOGF("nopbreak: mprotect failed base=%lx (errno %d)", base, errno);
+            continue;
+        }
+        if (direct_poke(site, nops, 5) != 0) {
+            LOGF("nopbreak: direct poke FAILED at %lx", site);
+            continue;
+        }
+        u8 back[5] = {0};
+        direct_peek(site, back, 5);
+        LOGF("nopbreak: call DbgBreakPoint at %lx -> NOP (readback %02x %02x %02x %02x %02x)",
+             site, back[0], back[1], back[2], back[3], back[4]);
+        return;
+    }
+}
+
+/* ---- guarded direct access (the CPU's own view of the address) ----
+ * /proc/self/mem can see a different view of the game's pages than the
+ * executing threads (the protection re-maps code+data at its phase
+ * transition; external pokes land on the external view only).  These
+ * helpers read/write through the MMU like a game thread would, with a
+ * SIGSEGV guard so a bad address can't kill the host. */
+static __thread sigjmp_buf g_gate_env;
+static volatile __thread int g_gate_armed;
+static volatile __thread int g_guard_active;
+static struct sigaction g_old_segv, g_old_bus;
+static void gate_fault(int sig)
+{
+    if (g_guard_active)
+        siglongjmp(g_gate_env, 1);
+    /* foreign thread faulted inside our handler window: restore the real
+     * handler and return — the faulting instruction re-executes and is
+     * delivered to the original handler (wine's, for game threads). */
+    sigaction(sig, sig == SIGSEGV ? &g_old_segv : &g_old_bus, NULL);
+}
+static int view_guard(int (*op)(void *), void *arg)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = gate_fault;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &g_old_segv);
+    sigaction(SIGBUS, &sa, &g_old_bus);
+    int rc;
+    g_guard_active = 1;
+    g_gate_armed = 1;
+    if (sigsetjmp(g_gate_env, 1) == 0)
+        rc = op(arg);
+    else
+        rc = -1;
+    g_gate_armed = 0;
+    g_guard_active = 0;
+    sigaction(SIGSEGV, &g_old_segv, NULL);
+    sigaction(SIGBUS, &g_old_bus, NULL);
+    return rc;
+}
+struct view_arg { u64 addr; void *buf; size_t len; };
+static int view_read_op(void *p)
+{
+    struct view_arg *a = p;
+    memcpy(a->buf, (const void *)(uintptr_t)a->addr, a->len);
+    return 0;
+}
+static int view_write_op(void *p)
+{
+    struct view_arg *a = p;
+    memcpy((void *)(uintptr_t)a->addr, a->buf, a->len);
+    return 0;
+}
+static int direct_peek(u64 addr, void *buf, size_t len)
+{
+    struct view_arg a = { addr, buf, len };
+    return view_guard(view_read_op, &a);
+}
+static int direct_poke(u64 addr, const void *buf, size_t len)
+{
+    struct view_arg a = { addr, (void *)buf, len };
+    return view_guard(view_write_op, &a);
+}
+
+/* game PEB base (captured after the hooks go in); used to keep
+ * PEB->BeingDebugged zeroed from the preinstall loop */
+static u64 g_peb;
+static void scan_find_peb(void);
+static void peb_housekeeping(void);
+static void walk_ldr_notifications(void);
+static void walk_ldr_modules(void);
+
+static int g_gate_remap = 1;   /* D2_NOREMAP=1 disables the SSN remap */
+
+/* Init store instructions that (re)zero gate_ptr — NOPed so the gate
+ * init can never tear our dispatch down (the pre-alloc store at
+ * +0x80AE466 writes rax unconditionally, the post-protect add at
+ * +0x80AE55E re-biases it).  Keystream/trampoline writes go through
+ * [gate_base], which we point at a sacrificial RW page instead. */
+#define INIT_STORE_GP1  (0x140000000ULL + 0x80AE466) /* mov [gp],rax (8B) */
+#define INIT_STORE_GP2  (0x140000000ULL + 0x80AE55E) /* add [gp],rbx (7B) */
+#define TAIL1_ADDR      (0x140000000ULL + 0x80D827C) /* copy1 tail nops/xchg */
+#define TAIL2_ADDR      (0x140000000ULL + 0x80D8AD8) /* copy2 tail nops/xchg */
+static const u32 PARK_XCHG = 0x243C874CU;            /* 4c 87 3c 24 */
+static const u64 NOP8 = 0x9090909090909090ULL;
+
+/* build the engine page (V3 stub + remap table, sub-4GB for the table's
+ * absolute disp32) and install it at [0x7ffe0100].  The game's own gate
+ * machinery (init, gate_ptr, trampolines) is left completely alone: every
+ * unit's trampoline `call [0x7ffe0100]` lands in our engine, which
+ * remaps eax and dispatches through wine's [0x7ffe1000].  Entering at
+ * page+0x16 skips the gate-page header (xchg/jmp/magic) that only
+ * matters for direct gate_ptr entry. */
+static u64 install_engine(void)
+{
+    static const u64 hints[] = { 0x20000000, 0x10000000, 0x30000000,
+                                 0x40000000, 0x60000000, 0x70000000 };
+    u8 *pg = NULL;
+    for (size_t hi = 0; hi < sizeof(hints) / sizeof(hints[0]); hi++) {
+        void *q = mmap((void *)(uintptr_t)hints[hi], 0x4000,
+                       PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (q == MAP_FAILED)
+            continue;
+        if ((u64)q >> 32) {
+            munmap(q, 0x4000);
+            continue;
+        }
+        pg = q;
+        break;
+    }
+    if (!pg) {
+        LOGF("engine: no sub-4GB page available");
+        return 0;
+    }
+    u8 magic_b6 = getenv("D2_NOSTATIC") ? 0xC3 : 0x7F;
+    u8 magic_b7 = getenv("D2_NOSTATIC") ? 0x90 : 0xC3;
+    u32 taddr = (u32)(u64)pg + 0x80;
+    memcpy(pg, GATE_STUB_V3, sizeof(GATE_STUB_V3));
+    pg[6] = magic_b6; pg[7] = magic_b7;
+    memcpy(pg + 0x21, &taddr, 4);          /* movzx table imm32 */
+    /* Pure IDENTITY dispatch table.  The game's tree maps magic -> LIVE
+     * wine SSNs (its init hashes ntdll exports and parses the stubs
+     * itself), so any 22H2->wine translation here corrupts them: the old
+     * table's 0xffff holes above 0x62 turned tree SSNs like 0x70 or
+     * 0x102 into STATUS_INVALID_SYSTEM_SERVICE. */
+    {
+        u16 *rt = (u16 *)(pg + 0x80);
+        for (int i = 0; i < 512; i++)
+            rt[i] = (u16)i;
+    }
+    /* Gate trampoline at +0x50: the exact bytes the game's own init
+     * writes into its gate page.  Its first qword hi16 is 0xc37f and
+     * 0xc37f|0x1725 == 0xd77f, so gate_ptr aimed here passes the gate
+     * gadgets' integrity check (the old page-base target, hi16 0x90c3
+     * -> 0x97e7, failed the unpatched 0xd77f check). */
+    {
+        static const u8 gate_tramp[8] = {
+            0xFF,0x14,0x25,0x00,0x10,0xFE,0x7F,     /* call [0x7ffe1000] */
+            0xC3,                                    /* ret */
+        };
+        memcpy(pg + 0x50, gate_tramp, sizeof(gate_tramp));
+    }
+    /* Terminate guard (shares DENYCNT with the thunk): the sweep's
+     * self-destruct NtTerminateProcess(-1, ...) arrives through the
+     * V3 path ([0x7ffe0100] -> +0x2b jmp) as well as the thunk
+     * ([0x7ffe1000]) — runs 82/83 died silently through the unguarded
+     * V3 hole.  Run 85: the game ALSO exits cleanly (code 0) through
+     * the gate ~1s after its init completes — the c0000005-only check
+     * let that through — so ANY game-dispatched 2c/2d with a self
+     * handle is now denied (wine's own terminates use its internal
+     * stubs and never cross this path).  On deny: eax=c0000022, ret to
+     * the trampoline (the stack is untouched since the unit's call). */
+    {
+        static const u8 guard[] = {
+            0x3D,0x2C,0x00,0x00,0x00,             /* 0x00 cmp eax,0x2c */
+            0x74,0x0F,                            /* 0x05 je .t1 */
+            0x3D,0x2D,0x00,0x00,0x00,             /* 0x07 cmp eax,0x2d */
+            0x75,0x23,                            /* 0x0c jne .dispatch */
+            0x49,0x83,0xFA,0xFE,                  /* 0x0e cmp r10,-2 */
+            0x75,0x1D,                            /* 0x12 jne .dispatch */
+            0xEB,0x06,                            /* 0x14 jmp .deny */
+            0x49,0x83,0xFA,0xFF,                  /* 0x16 .t1: cmp r10,-1 */
+            0x75,0x15,                            /* 0x1a jne .dispatch */
+            0x90,0x90,0x90,0x90,0x90,0x90,        /* 0x1c .deny: (code check
+                                                     removed — deny any) */
+            0x90,0x90,                            /* 0x22 */
+            0xF0,0xFF,0x05,0,0,0,0,               /* 0x24 lock inc dword [rip+d] DENYCNT */
+            0xB8,0x22,0x00,0x00,0xC0,             /* 0x2b mov eax,0xc0000022 */
+            0xC3,                                 /* 0x30 ret */
+            0xFF,0x25,0,0,0,0,                    /* 0x31 .dispatch: jmp [rip+d] ORIG */
+        };
+        memcpy(pg + 0x480, guard, sizeof(guard));
+        u32 gd = (u32)(TDT_DENYCNT - (0x480 + 0x2b));  /* rip-after = pg+0x4ab */
+        memcpy(pg + 0x480 + 0x27, &gd, 4);
+        gd = (u32)(TDT_ORIG - (0x480 + 0x37));         /* rip-after = pg+0x4b7 */
+        memcpy(pg + 0x480 + 0x33, &gd, 4);
+    }
+    u64 engine = (u64)pg + 0x16;
+    /* KUSD is a read-only SHARED wineserver tmpfs mapping at game runtime;
+     * escalate direct -> mprotect -> MAP_FIXED (see engine_slot_write) */
+    if (engine_slot_write(engine) != 0) {
+        LOGF("engine: slot write failed — all paths (direct/mprotect/MAP_FIXED)");
+        return 0;
+    }
+    g_engine_page = (u64)pg;
+    u64 back = 0;
+    mem_peek(ENGINE_SLOT, &back, 8);
+    LOGF("engine: %lx installed at [0x7ffe0100] (readback %lx, magic %02x%02x)",
+         engine, back, magic_b7, magic_b6);
+    return (u64)pg;
+}
+
+/* ---- gate_ptr NULL-fault first-aid -------------------------------- *
+ * The gate init stores 0 into gate_ptr whenever its gate-page alloc
+ * fails (always, under wine), and a later re-protect cycle re-runs the
+ * same stores minutes into the run.  A check firing inside the 5ms
+ * preinstall refill beat NULL-derefs at `mov r10,[r10]` and the game's
+ * handlers re-fault millions of times faster than the beat can refill —
+ * the multi-GB seh storm that ended run 78.  Catch the fault in-process
+ * and repair the context: r10 = trampoline pointer (so the retried
+ * second deref loads the magic qword) and gate_ptr = trampoline (so the
+ * next check starts live).  No game code is modified (KEEPGATE trips
+ * the tamper checks); every other SIGSEGV is forwarded to wine's
+ * previous handler untouched. */
+static int g_segv_fd = -1;
+static struct sigaction g_old_segv;
+static volatile u64 g_segv_fixcnt, g_segv_fwdcnt;
+
+static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
+{
+    static volatile int busy;
+    ucontext_t *uc = (ucontext_t *)uctx_;
+    u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    u64 addr = (u64)(uintptr_t)info->si_addr;
+    u64 page = g_engine_page;
+
+    if (busy || !page)
+        goto fwd;
+    /* gate_ptr zero-race (runs 114-117): the game's init zeroes gate_ptr
+     * and re-stores it ~6ms later; a gate call inside that window jumps
+     * through 0 and faults at rip=0.  The unit's stack is intact (jmp/
+     * call pushed nothing or pushed the return address), so replay the
+     * intended target — the trampoline — and re-poke the gate ptr.
+     * A zeroed context (rsp bogus, runs 99-101) is NOT this: forward it. */
+    if (addr == 0 && rip == 0) {
+        u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+        if (rsp > 0x10000ULL && rsp < 0x800000000000ULL) {
+            busy = 1;
+            *(volatile u64 *)GATE_PTR_ADDR = page + 0x50;
+            uc->uc_mcontext.gregs[REG_RIP] = page + 0x50;
+            busy = 0;
+            {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu rip=0 REPLAY->trampoline rsp=%llx\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)rsp);
+            }
+            return;
+        }
+        goto fwd;
+    }
+    /* the gate check deref: 4d 8b 12 = mov r10,[r10] */
+    if (addr == 0 && rip >= 0x140000000ULL && rip < 0x150000000ULL) {
+        volatile u8 *ip = (volatile u8 *)rip;
+        if (ip[0] == 0x4d && ip[1] == 0x8b && ip[2] == 0x12) {
+            static volatile u64 last_rip;
+            static volatile int same;
+            if (rip == last_rip && ++same > 1000)
+                goto fwd;                     /* not healing — let wine crash */
+            if (rip != last_rip) { last_rip = rip; same = 0; }
+            busy = 1;
+            *(volatile u64 *)GATE_PTR_ADDR = page + 0x50;
+            uc->uc_mcontext.gregs[REG_R10] = page + 0x50;
+            busy = 0;
+            {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu rip=%llx\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)rip);
+            }
+            return;
+        }
+    }
+    /* stub self-heal (run 119: a mis-targeted jae executed zeroed stub
+     * bytes as `add [rax],al`, faulting on the SSN in rax ~100M times/s —
+     * wine's handler just returns, so the same bytes re-fault forever):
+     * a fault whose rip is inside the engine page can only come from
+     * corrupt/garbage stub bytes (the whole 0x4000 page is mapped, so
+     * in-page data accesses never fault).  Replay the intended refusal:
+     * return through the trampoline ret with STATUS_INVALID_SYSTEM_
+     * SERVICE — byte-identical to the BADSSN ret path. */
+    if (page && rip >= page && rip < page + 0x4000) {
+        u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+        if (rsp > 0x10000ULL && rsp < 0x800000000000ULL) {
+            busy = 1;
+            uc->uc_mcontext.gregs[REG_RIP] = page + 0x57;
+            uc->uc_mcontext.gregs[REG_RAX] = 0xc000001cULL;
+            busy = 0;
+            {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (n < 20 || (n & 1023) == 0) {
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu STUBHEAL rip=%llx "
+                            "addr=%llx rsp=%llx\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)rip, (unsigned long long)addr,
+                            (unsigned long long)rsp);
+                    if (n == 0) {
+                        /* full derailment snapshot (run 122): who jumped
+                         * mid-trampoline, and what the stack held */
+                        static const char *gn[17] = {
+                            "R8","R9","R10","R11","R12","R13","R14","R15",
+                            "RDI","RSI","RBP","RBX","RDX","RAX","RCX","RSP","RIP"};
+                        for (int gi = 0; gi < 17; gi++)
+                            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                    "  STUBHEAL %s=%llx\n", gn[gi],
+                                    (unsigned long long)
+                                    uc->uc_mcontext.gregs[REG_R8 + gi]);
+                        for (int qi = -8; qi < 24; qi++) {
+                            u64 sv = 0;
+                            mem_peek(rsp + 8 * qi, &sv, 8);
+                            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                    "  STUBHEAL stk[%+d] %llx = %llx\n",
+                                    qi * 8,
+                                    (unsigned long long)(rsp + 8 * qi),
+                                    (unsigned long long)sv);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+fwd:
+    {
+        u64 n = __sync_fetch_and_add(&g_segv_fwdcnt, 1);
+        /* first 8 + power-of-2 milestones: a silent fwd storm (rip/addr
+         * never logged) cost run 115 a full forensic reconstruction */
+        if (n < 8 || (n & (n - 1)) == 0) {
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-segv: FWD #%llu rip=%llx addr=%llx busy=%d page=%lx\n",
+                    (int)getpid(), (unsigned long long)n,
+                    (unsigned long long)rip, (unsigned long long)addr,
+                    busy, (unsigned long long)page);
+            if (n == 0) {
+                /* first FWD = the derailment entry: full snapshot */
+                u64 rsp0 = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                static const char *gn[17] = {
+                    "R8","R9","R10","R11","R12","R13","R14","R15",
+                    "RDI","RSI","RBP","RBX","RDX","RAX","RCX","RSP","RIP"};
+                for (int gi = 0; gi < 17; gi++)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "  FWD0 %s=%llx\n", gn[gi],
+                            (unsigned long long)
+                            uc->uc_mcontext.gregs[REG_R8 + gi]);
+                for (int qi = -4; qi < 20; qi++) {
+                    u64 sv = 0;
+                    mem_peek(rsp0 + 8 * qi, &sv, 8);
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "  FWD0 stk[%+d] %llx = %llx\n", qi * 8,
+                            (unsigned long long)(rsp0 + 8 * qi),
+                            (unsigned long long)sv);
+                }
+            }
+        }
+    }
+    if (g_old_segv.sa_flags & SA_SIGINFO) {
+        if (g_old_segv.sa_sigaction)
+            g_old_segv.sa_sigaction(sig, info, uctx_);
+        return;
+    }
+    if (g_old_segv.sa_handler == SIG_DFL || g_old_segv.sa_handler == SIG_IGN) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
+    g_old_segv.sa_handler(sig);
+}
+
+static struct sigaction g_our_sa;
+
+/* Re-assert our handler: it must be installed AFTER wine's ntdll signal
+ * init (an early install is silently overwritten — run 80: trap dead,
+ * old handler captured as (nil)).  Cheap enough to run every beat. */
+static void gate_segv_reassert(void)
+{
+    struct sigaction cur;
+    if (!g_our_sa.sa_sigaction)
+        return;
+    if (sigaction(SIGSEGV, &g_our_sa, &cur) == 0 &&
+        cur.sa_sigaction != gate_segv_handler) {
+        if (g_old_segv.sa_sigaction != cur.sa_sigaction)
+            LOGF("gate-segv: trap (re)armed, wine handler %p",
+                 (void *)(uintptr_t)cur.sa_sigaction);
+        g_old_segv = cur;
+    }
+}
+
+static void gate_segv_install(void)
+{
+    static int done;
+    if (done || !g_log)
+        return;
+    done = 1;
+    memset(&g_our_sa, 0, sizeof(g_our_sa));
+    g_our_sa.sa_sigaction = gate_segv_handler;
+    g_our_sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&g_our_sa.sa_mask);
+    g_segv_fd = fileno(g_log);
+    gate_segv_reassert();
+}
+
+/* ---- raw-syscall tripwire (seccomp, RET_ERRNO) ----
+ * Run 84: all three attempts died silently ~2s after /proc/pid/mem went
+ * EACCES — no seh exception, no wine-path terminate (the interpose never
+ * logged a caller), no dmesg entry.  The remaining self-destruct paths
+ * are raw syscalls issued outside every hooked code path.  A seccomp
+ * filter returns -EPERM for the suspects so the game survives its own
+ * kill attempt and keeps running.
+ * Session 19: RET_TRAP is UNUSABLE on this kernel (6.17.0-42: the SIGSYS
+ * handler is never run — verified with d2_sigsys_test5) and exit/exit_
+ * group must NOT be filtered (they killed our own returning threads in
+ * runs 92-98).  Everything is signal-free ERRNO now.
+ * Installed ONLY in the game process (preinstall thread, image MZ seen):
+ * the filter is immutable and inherits across exec while children re-exec
+ * — with exit traps gone the inherited filter is benign for the fake
+ * lsass children too (their own exits just work; the DUMPABLE/SECCOMP/
+ * SIGKILL denials are lost across their execve, which is fine). */
+static volatile u64 g_sigsys_cnt;
+
+static void gate_sigsys_handler(int sig, siginfo_t *si, void *uctx_)
+{
+    (void)sig;
+    static volatile int busy;
+    ucontext_t *uc = (ucontext_t *)uctx_;
+    greg_t *gr = uc->uc_mcontext.gregs;
+    long nr = si->si_syscall;
+    u64 site = (u64)(uintptr_t)si->si_call_addr;
+    int fd = g_segv_fd < 0 ? 2 : g_segv_fd;
+    u64 n = __sync_fetch_and_add(&g_sigsys_cnt, 1);
+    int logit = (n < 20 || (n & 255) == 0);
+
+    /* seccomp SIGSYS delivers rip = insn+2, i.e. already past the syscall
+     * (si_call_addr == the same address); never adjust rip — verified in
+     * d2_tripwire_test: adjusting by 2 resumes inside the caller's cmp
+     * and SIGILLs the process */
+
+    if (busy) {                        /* never reenter the logger */
+        gr[REG_RAX] = (greg_t)(long)-EPERM;
+        return;
+    }
+    busy = 1;
+    if (nr == __NR_prctl) {
+        unsigned long opt = (unsigned long)gr[REG_RDI];
+        if (opt == 22 /* PR_SET_SECCOMP: filter install attempt */) {
+            if (logit)
+                dprintf(fd, "[%d] sigsys #%llu: prctl(PR_SET_SECCOMP=%lx) at %llx"
+                            " -- BLOCKED (-ENOSYS)\n",
+                        (int)getpid(), (unsigned long long)n, opt,
+                        (unsigned long long)site);
+            gr[REG_RAX] = (greg_t)(long)-ENOSYS;
+        } else {
+            if (logit)
+                dprintf(fd, "[%d] sigsys #%llu: prctl(opt=%lx a1=%lx) at %llx -- faked ok\n",
+                        (int)getpid(), (unsigned long long)n,
+                        (unsigned long)gr[REG_RDI], (unsigned long)gr[REG_RSI],
+                        (unsigned long long)site);
+            gr[REG_RAX] = 0;
+        }
+    } else if (nr == __NR_rt_sigaction) {
+        /* filter only traps this for SIGSYS (args[0]==31) */
+        if (logit)
+            dprintf(fd, "[%d] sigsys #%llu: rt_sigaction(SIGSYS) at %llx"
+                        " -- DROPPED (faked ok)\n",
+                    (int)getpid(), (unsigned long long)n,
+                    (unsigned long long)site);
+        gr[REG_RAX] = 0;
+    } else if (nr == __NR_seccomp) {
+        if (logit)
+            dprintf(fd, "[%d] sigsys #%llu: seccomp(op=%lx) at %llx"
+                        " -- BLOCKED (-ENOSYS, no second filter)\n",
+                    (int)getpid(), (unsigned long long)n,
+                    (unsigned long)gr[REG_RDI], (unsigned long long)site);
+        gr[REG_RAX] = (greg_t)(long)-ENOSYS;
+    } else if (nr == __NR_pidfd_send_signal) {
+        long sg = (long)gr[REG_RSI];
+        if (logit)
+            dprintf(fd, "[%d] sigsys #%llu: pidfd_send_signal(sig=%ld) at %llx -- %s\n",
+                    (int)getpid(), (unsigned long long)n, sg,
+                    (unsigned long long)site, sg == 9 ? "faked" : "passed");
+        if (sg == 9)
+            gr[REG_RAX] = 0;
+        else
+            gr[REG_RAX] = (greg_t)syscall(nr, gr[REG_RDI], gr[REG_RSI],
+                                          gr[REG_RDX], gr[REG_R10]);
+    } else if (nr == __NR_exit_group || nr == __NR_exit) {
+        if (logit)
+            dprintf(fd, "[%d] sigsys #%llu: %s(code=%lx) at %llx -- BLOCKED\n",
+                    (int)getpid(), (unsigned long long)n,
+                    nr == __NR_exit_group ? "exit_group" : "exit",
+                    (unsigned long)gr[REG_RDI], (unsigned long long)site);
+        if (nr == __NR_exit_group) {
+            gr[REG_RAX] = (greg_t)(long)-EPERM;   /* caller has fallbacks */
+        } else {
+            /* thread exit: the stub after `syscall` is noreturn garbage —
+             * returning would SIGSEGV (verified in d2_tripwire_test).
+             * Park the thread inside the handler instead: the process
+             * lives as long as its other threads do. */
+            busy = 0;
+            for (;;)
+                syscall(SYS_pause);
+        }
+    } else {                           /* kill / tgkill SIGKILL */
+        long target = (long)gr[REG_RDI];
+        int self = target == (long)getpid();
+        if (logit)
+            dprintf(fd, "[%d] sigsys #%llu: nr=%ld pid=%ld sig=%ld at %llx -- %s\n",
+                    (int)getpid(), (unsigned long long)n, nr, target,
+                    nr == __NR_tgkill ? (long)gr[REG_RDX] : (long)gr[REG_RSI],
+                    (unsigned long long)site, self ? "faked" : "passed");
+        if (self)
+            gr[REG_RAX] = 0;
+        else
+            gr[REG_RAX] = (greg_t)syscall(nr, gr[REG_RDI], gr[REG_RSI],
+                                          gr[REG_RDX]);
+    }
+    busy = 0;
+}
+
+static void *gate_sigsys_rearm_thread(void *arg);
+static void spawn_fake_lsass(void);
+static void spawn_console_holder(void);
+static void gate_tripwire_install(void)
+{
+    static int done;
+    if (done)
+        return;
+    done = 1;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = gate_sigsys_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSYS, &sa, NULL) != 0) {
+        LOGF("sigsys: sigaction failed errno=%d", errno);
+        return;
+    }
+
+    /* Trap list.  Jump offsets are absolute target indices minus (i+1);
+     * layout indices are named so the arithmetic stays checkable.
+     * Session 19 kernel finding (6.17.0-42-generic, verified with
+     * /tmp/d2_sigsys_test5): SECCOMP_RET_TRAP NEVER runs the SIGSYS
+     * handler on this kernel — the trap delivery forces SIG_DFL, so every
+     * trapped syscall was a process kill.  Runs 92-98 died this way: our
+     * own hook_thread returning from its scan issued the glibc thread-exit
+     * SYS_exit(0), the filter trapped it and the process died while the
+     * game was still loading (core: main thread in pread64 of the exe).
+     * The filter therefore uses SECCOMP_RET_ERRNO|EPERM (no signal at
+     * all) and does NOT trap exit/exit_group — thread exits must work.
+     * seccomp()/prctl(PR_SET_SECCOMP)/pidfd_send_signal(9)/kill(9)/
+     * tgkill(9) still return -EPERM so the protection can neither install
+     * its own filter nor SIGKILL itself; rt_sigaction(SIGSYS) SETs fail
+     * so the handler can never be replaced (GETs, args[1]==0, pass). */
+    /* Layout: the syscall-number checks are CONSECUTIVE (each non-match
+     * falls through to the next check), then the per-syscall arg-check
+     * blocks follow, each ending in its own ALLOW (or I_DENY).  Verified
+     * by d2_filter3_test (kill(9) MUST return EPERM, not execute). */
+    enum {
+        I_ARCHLD = 0, I_ARCH, I_NRLD,
+        I_PR, I_TK, I_KL, I_RSA, I_SC, I_PIDFD,
+        I_PRLD, I_PRJ, I_PR22J, I_PRA, I_PR1LD, I_PR1J, I_PR1A,
+        I_TKLD, I_TKJ, I_TKA,
+        I_KLLD, I_KLJ, I_KLA,
+        I_RSLD, I_RS1J, I_RS0LD, I_RS0J,
+        I_PDLD, I_PDJ, I_PDA,
+        I_DENY, I_ALLOW2
+    };
+    struct sock_filter ins[] = {
+        [I_ARCHLD] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, arch)),
+        [I_ARCH]   = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64,
+                              0, I_ALLOW2 - (I_ARCH + 1)),
+        [I_NRLD]   = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, nr)),
+        [I_PR]     = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl,
+                              I_PRLD - (I_PR + 1), 0),
+        [I_TK]     = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_tgkill,
+                              I_TKLD - (I_TK + 1), 0),
+        [I_KL]     = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kill,
+                              I_KLLD - (I_KL + 1), 0),
+        [I_RSA]    = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigaction,
+                              I_RSLD - (I_RSA + 1), 0),
+        [I_SC]     = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_seccomp,
+                              I_DENY - (I_SC + 1), 0),
+        [I_PIDFD]  = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                              __NR_pidfd_send_signal,
+                              I_PDLD - (I_PIDFD + 1),
+                              I_ALLOW2 - (I_PIDFD + 1)),
+        [I_PRLD]   = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, args[0])),
+        [I_PRJ]    = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_DUMPABLE,
+                              I_PR1LD - (I_PRJ + 1),
+                              I_PR22J - (I_PRJ + 1)),
+        [I_PR22J]  = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                              22 /* PR_SET_SECCOMP */,
+                              I_DENY - (I_PR22J + 1),
+                              I_PRA - (I_PR22J + 1)),
+        [I_PRA]    = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        [I_PR1LD]  = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, args[1])),
+        [I_PR1J]   = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0,
+                              I_DENY - (I_PR1J + 1), 0),
+        [I_PR1A]   = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        [I_TKLD]   = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, args[2])),
+        [I_TKJ]    = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9,
+                              I_DENY - (I_TKJ + 1), 0),
+        [I_TKA]    = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        [I_KLLD]   = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, args[1])),
+        [I_KLJ]    = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9,
+                              I_DENY - (I_KLJ + 1), 0),
+        [I_KLA]    = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        [I_RSLD]   = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, args[1])),
+        [I_RS1J]   = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0,
+                              I_ALLOW2 - (I_RS1J + 1), 0), /* GET: allow */
+        [I_RS0LD]  = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, args[0])),
+        [I_RS0J]   = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIGSYS,
+                              I_DENY - (I_RS0J + 1),
+                              I_ALLOW2 - (I_RS0J + 1)),
+        [I_PDLD]   = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data, args[1])),
+        [I_PDJ]    = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9,
+                              I_DENY - (I_PDJ + 1), 0),
+        [I_PDA]    = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        [I_DENY]   = BPF_STMT(BPF_RET | BPF_K,
+                              SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        [I_ALLOW2] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {
+        .len = (unsigned short)(sizeof(ins) / sizeof(ins[0])),
+        .filter = ins,
+    };
+
+    if (syscall(__NR_prctl, PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL) != 0) {
+        LOGF("sigsys: NNP failed errno=%d", errno);
+        return;
+    }
+    /* TSYNC is mandatory: without it the filter covers ONLY the calling
+     * (preinstall) thread — runs 88-90: the game's own threads exited
+     * through unfiltered exit()/exit_group() and the process died with
+     * the tripwire blind.  TSYNC applies it to every existing thread. */
+    if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0) {
+        LOGF("sigsys: filter install (tsync) failed errno=%d", errno);
+        return;
+    }
+    LOGF("sigsys: tripwire armed (ERRNO|EPERM: prctl DUMPABLE(0)/SECCOMP, "
+         "seccomp(), pidfd_send_signal(9), kill/tgkill SIGKILL, "
+         "rt_sigaction SIGSYS SET; exit/exit_group ALLOWED)");
+    g_tripwire_armed = 1;
+
+    /* Runs 93-98 mystery SOLVED (session 19): the deaths were our OWN
+     * hook_thread returning -> glibc SYS_exit(0) -> trapped (RET_TRAP on
+     * exit = process kill, handler never runs on kernel 6.17).  With the
+     * ERRNO filter and exit traps gone nothing can replace the handler
+     * anyway: rt_sigaction(SIGSYS) SETs return -EPERM from the filter.
+     * The rearm thread stays as a cheap detector: if the GET ever shows a
+     * foreign handler, log it loudly. */
+    {
+        pthread_t rt;
+        if (pthread_create(&rt, NULL, gate_sigsys_rearm_thread, NULL) == 0)
+            pthread_detach(rt);
+    }
+}
+
+static void *gate_sigsys_rearm_thread(void *arg)
+{
+    (void)arg;
+    struct sigaction want;
+    memset(&want, 0, sizeof(want));
+    want.sa_sigaction = gate_sigsys_handler;
+    want.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&want.sa_mask);
+    for (;;) {
+        struct sigaction cur;
+        if (sigaction(SIGSYS, NULL, &cur) == 0 &&
+            cur.sa_sigaction != gate_sigsys_handler) {
+            sigaction(SIGSYS, &want, NULL);
+            LOGF("sigsys: handler re-armed (was replaced)");
+        }
+        usleep(20000);
+    }
+    return NULL;
+}
+
+static void *gate_preinstall_thread(void *arg)
+{
+    (void)arg;
+    if (getenv("D2_NOREMAP")) g_gate_remap = 0;
+    /* the LD_PRELOAD constructor can run several times per process (wine
+     * reloads); only one preinstall thread may manage the engine */
+    static volatile int preinstall_once;
+    if (__sync_lock_test_and_set(&preinstall_once, 1)) {
+        LOGF("gate-preinstall: duplicate instance suppressed");
+        return NULL;
+    }
+    if (getenv("D2_NOPREINSTALL")) {
+        LOGF("gate-preinstall: disabled (D2_NOPREINSTALL)");
+        return NULL;
+    }
+    LOGF("gate-preinstall: thread up tid=%d", (int)syscall(SYS_gettid));
+    u64 engine_page = install_engine();   /* may fail if KUSD not mapped yet */
+    if (engine_page && getenv("D2_NOPRELOOP")) {
+        /* experiment: engine installed once, no persistent ELF loop —
+         * the emu hooks keep the slot poked once LPC traffic starts */
+        LOGF("gate-preinstall: D2_NOPRELOOP — exiting after one-shot install");
+        return NULL;
+    }
+    u64 last_gp = 0;
+    int seen_globals = 0, seen_mz = 0;
+    /* The game's code pages are EIO to /proc/self/mem while running, so
+     * nothing here reads or writes code: the tail parking is installed by
+     * the protection itself (phase 2), the init's store/teardown race is
+     * covered by the 5ms re-arm below, and the integrity magic comes from
+     * the launch config (D2_NOSTATIC leaves the original 0x97e7 check,
+     * whose passing hi16 is 0x90c3; the d2_combo IMM_CALL-patched 0xd77f
+     * check wants 0xc37f). */
+    u8 magic_b6 = getenv("D2_NOSTATIC") ? 0xC3 : 0x7F;
+    u8 magic_b7 = getenv("D2_NOSTATIC") ? 0x90 : 0xC3;
+    for (;;) {
+        usleep(5000);
+        if (!engine_page) {
+            /* KUSD (0x7ffe0000) is mapped by wine's preloader, which runs
+             * after our constructor — retry until it exists. */
+            u64 probe = 0;
+            if (mem_peek(ENGINE_SLOT, &probe, 8)) {
+                engine_page = install_engine();
+                if (!engine_page) continue;
+            } else {
+                continue;
+            }
+        }
+        u64 gp = 0;
+        u8 flag = 0;
+        if (!mem_peek(GATE_PTR_ADDR, &gp, 8) ||
+            !mem_peek(GATE_FLAG_ADDR, &flag, 1))
+            continue;                     /* game image not mapped here */
+        if (!seen_globals) {
+            LOGF("gate-preinstall: game globals readable gp=%lx flag=%x", gp, flag);
+            seen_globals = 1;
+        }
+        u16 mz = 0;
+        if (!mem_peek(0x140000000ULL, &mz, 2) || mz != 0x5A4D) {
+            static int mz_warned = 0;
+            if (seen_globals && !mz_warned) {
+                LOGF("gate-preinstall: globals ok but MZ peek=%d mz=%04x",
+                     mem_peek(0x140000000ULL, &mz, 2), mz);
+                mz_warned = 1;
+            }
+            continue;
+        }
+        if (!seen_mz) {
+            LOGF("gate-preinstall: image MZ ok (magic %02x%02x)", magic_b7, magic_b6);
+            g_game_image = 1;
+            seen_mz = 1;
+            scan_find_peb();
+            /* spawn the fake helper BEFORE arming the tripwire: children
+             * forked after the arm inherit the filter and lose the sigsys
+             * handler on their execve, dying SIGSYS on their own first
+             * exit() (the fake lsass core in run 97) */
+            spawn_fake_lsass();
+            /* wine's signal handlers are up by the time the exe maps */
+            gate_segv_install();
+            gate_tripwire_install();
+        }
+        gate_segv_reassert();
+        /* keep the engine pointer installed (cheap, idempotent) and log
+         * the game's gate_ptr lifecycle — but NEVER touch gate_ptr itself:
+         * overriding it trips the protection's tamper checks (the
+         * DbgUiRemoteBreakin self-destruct). */
+        u64 engine_now = 0;
+        int eng_read = mem_peek(ENGINE_SLOT, &engine_now, 8);
+        static int eng_churn;
+        if (eng_read && engine_now != engine_page + 0x16) {
+            eng_churn++;
+            int rv = engine_slot_write(engine_page + 0x16);
+            u64 back = 0;
+            int back_ok = mem_peek(ENGINE_SLOT, &back, 8);
+            if (eng_churn <= 3 || (eng_churn & 63) == 0)
+                LOGF("engine slot churn #%d: %lx -> repoke rv=%d back_ok=%d back=%lx",
+                     eng_churn, engine_now, rv, back_ok, back);
+        }
+        /* dispatcher thunk: wine writes its dispatch pointer into
+         * [0x7ffe1000] during ntdll init — wait for it, then flip the
+         * slot to our remap thunk (see install_dispatcher_thunk). */
+        if (!g_thunk_installed && !getenv("D2_NODTHUNK")) {
+            u64 dprobe = 0;
+            if (mem_peek(TDT_SLOT, &dprobe, 8) && dprobe) {
+                if (install_dispatcher_thunk((u8 *)(uintptr_t)engine_page) == 0)
+                    g_thunk_installed = 1;
+            }
+        }
+        /* gate_ptr pre-install: the game's init allocates its gate page
+         * THROUGH the gate dispatch (0x80b19d8 -> copy1 tail -> jmp
+         * [gate_ptr]), which NULL-derefs until the init completes — the
+         * Windows engine resolves this by pre-installing the gate before
+         * the game runs.  The V3 page fits: first qword hi16 0xca5a
+         * passes the (|0x1725 == 0xd77f) integrity check, +0 entry
+         * un-parks the tail xchg, and remap+thunk dispatch game SSNs.
+         * Only while gate_ptr is 0 — the init's own successful alloc
+         * re-points it and from then on the game owns the gate. */
+        if (gp == 0 && !getenv("D2_NOGP")) {
+            /* aim gate_ptr at the +0x50 trampoline (call [0x7ffe1000];
+             * ret) — its qword passes the 0xd77f integrity check and the
+             * thunk's shift path matches the trampoline's call ABI */
+            int grv = slot_write(GATE_PTR_ADDR, engine_page + 0x50);
+            static int gp_logs;
+            if (gp_logs < 3 || (gp_logs++ & 255) == 0)
+                LOGF("gate-preinstall: gate_ptr 0 -> trampoline %lx (rv=%d)",
+                     engine_page + 0x50, grv);
+        }
+        if (flag == 0) {
+            /* the game's init only stores gate_flag after its own gate
+             * setup completes; with our trampoline already serving the
+             * gate, mark it ready immediately so later checks (and any
+             * init path that bails on a failed alloc) see a live gate */
+            static const u8 one = 1;
+            static int fl_logs;
+            if (mem_poke(GATE_FLAG_ADDR, &one, 1) == 0 && fl_logs++ < 3)
+                LOGF("gate-preinstall: gate_flag 0 -> 1");
+        }
+        u64 gbase = 0;
+        mem_peek(GATE_BASE_ADDR, &gbase, 8);
+        static u64 last_gbase;
+        if (gbase != last_gbase) {
+            LOGF("gate-preinstall: game gate page base %llx -> %llx (flag=%x)",
+                 (unsigned long long)last_gbase, (unsigned long long)gbase, flag);
+            last_gbase = gbase;
+        }
+        static int beats;
+        if (++beats % 400 == 0)
+            LOGF("preinstall alive: eng_read=%d eng=%lx gp=%lx gbase=%llx flag=%x peb=%lx "
+                 "segvfix=%llu segvfwd=%llu",
+                 eng_read, engine_now, gp, (unsigned long long)gbase, flag, g_peb,
+                 (unsigned long long)g_segv_fixcnt,
+                 (unsigned long long)g_segv_fwdcnt);
+        if (gp != last_gp) {
+            LOGF("gate-preinstall: gate_ptr %lx -> %lx (flag=%x)", last_gp, gp, flag);
+            last_gp = gp;
+        }
+        peb_housekeeping();
+        static int diag_beats;
+        if (++diag_beats % 400 == 0) {   /* ~every 2s */
+            walk_ldr_notifications();
+            walk_ldr_modules();
+            if (g_thunk_installed && engine_page) {
+                u64 okc = 0, failc = 0, fwdc = 0, badc = 0, last = 0;
+                mem_peek(engine_page + TDT_OKCNT, &okc, 8);
+                mem_peek(engine_page + TDT_FAILCNT, &failc, 8);
+                mem_peek(engine_page + TDT_FWDCNT, &fwdc, 8);
+                mem_peek(engine_page + TDT_BADSSNCNT, &badc, 8);
+                mem_peek(engine_page + TDT_LASTSSN, &last, 8);
+                LOGF("dthunk beat: ok=%llu fail=%llu fwd=%llu badssn=%llu "
+                     "lastssn=%llx",
+                     (unsigned long long)okc, (unsigned long long)failc,
+                     (unsigned long long)fwdc, (unsigned long long)badc,
+                     (unsigned long long)last);
+            }
+        }
+    }
+}
+
 static NTSTATUS wrap_NtFreeVirtualMemory(HANDLE proc, void **base, u64 *size, u32 type)
 {
     NTSTATUS st = ((NTSTATUS (*)(HANDLE, void **, u64 *, u32))
@@ -742,32 +2649,432 @@ static NTSTATUS wrap_NtProtectVirtualMemory(HANDLE proc, void **base, u64 *size,
     return st;
 }
 
+/* ---- debug-attach interception: the protection's helper children
+ * debug-attach to the game (NtDebugActiveProcess, SSN 0x8a); wine then
+ * delivers a DbgUiRemoteBreakin thread whose int3 (gated on
+ * PEB->BeingDebugged) kills the game when the helper dies before
+ * consuming the debug event.  Deny the attach by default;
+ * D2_ALLOWDEBUG=1 passes it through for experiments. */
+static NTSTATUS emu_NtDebugActiveProcess(HANDLE proc, HANDLE dbg)
+{
+    LOGF("emu_NtDebugActiveProcess(proc=%p dbg=%p)", proc, dbg);
+    if (getenv("D2_ALLOWDEBUG")) {
+        NTSTATUS st = ((NTSTATUS (*)(HANDLE, HANDLE))hook_orig_by_ssn(0x8a))(proc, dbg);
+        LOGF("  NtDebugActiveProcess passthrough -> %08x", st);
+        return st;
+    }
+    return 0xC0000022; /* STATUS_ACCESS_DENIED */
+}
+static NTSTATUS emu_NtCreateDebugObject(HANDLE *handle, OBJECT_ATTRIBUTES *attr, ULONG flags)
+{
+    NTSTATUS st = ((NTSTATUS (*)(HANDLE *, OBJECT_ATTRIBUTES *, ULONG))
+                   hook_orig_by_ssn(0xa6))(handle, attr, flags);
+    LOGF("emu_NtCreateDebugObject -> %08x h=%p", st, handle ? *handle : 0);
+    return st;
+}
+static NTSTATUS emu_NtRemoveProcessDebug(HANDLE proc, HANDLE dbg)
+{
+    LOGF("emu_NtRemoveProcessDebug(proc=%p dbg=%p)", proc, dbg);
+    return ((NTSTATUS (*)(HANDLE, HANDLE))hook_orig_by_ssn(0xd4))(proc, dbg);
+}
+
+/* ---- BeingDebugged suppression: wine sets PEB->BeingDebugged when a
+ * debug port exists; the game's DbgUiRemoteBreakin path int3s on it.
+ * wine_capture_peb() runs on a game thread (a wrap/emu entry) and reads
+ * TEB->ProcessEnvironmentBlock via gs.  NEVER call wine syscall handlers
+ * from lpcemu's own pthreads — they have no TEB and the call wedges the
+ * hook thread (seen in run 45: game threads became unptraceable). */
+static void wine_capture_peb(void)
+{
+    if (g_peb) return;
+    u64 teb = 0, peb = 0;
+    asm volatile("movq %%gs:0x30, %0" : "=r"(teb) :: "memory");
+    if (teb < 0x10000 || teb >= 0x800000000000ULL) return;
+    if (direct_peek(teb + 0x60, &peb, 8) != 0) return;
+    if (peb < 0x10000 || peb >= 0x800000000000ULL) return;
+    g_peb = peb;
+    LOGF("peb captured at %lx (teb %lx)", peb, teb);
+}
+
+/* fallback PEB discovery without a wine TEB: scan writable maps for TEBs
+ * (self-pointer at +0x30) and take the PEB pointer their +0x60 slots
+ * agree on.  Runs once, from the preinstall thread. */
+static void scan_find_peb(void)
+{
+    if (g_peb) return;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (!strstr(line, "rw")) continue;
+        u64 lo = 0, hi = 0;
+        if (sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
+        if (hi - lo > 0x4000000) continue;         /* skip huge regions */
+        if (hi - lo < 0x1000) continue;
+        size_t len = hi - lo;
+        u8 *buf = malloc(len);
+        if (!buf) continue;
+        int fd = open("/proc/self/mem", O_RDONLY);
+        if (fd < 0 || pread(fd, buf, len, (off_t)lo) != (ssize_t)len) {
+            if (fd >= 0) close(fd);
+            free(buf);
+            continue;
+        }
+        close(fd);
+        u64 tally = 0;
+        int votes = 0;
+        for (u64 off = 0; off + 0x68 <= len; off += 8) {
+            u64 t;
+            memcpy(&t, buf + off, 8);
+            if (t != lo + off) continue;           /* TEB self-pointer */
+            u64 p;
+            memcpy(&p, buf + off + 0x60, 8);
+            if (p < 0x10000 || p >= 0x800000000000ULL) continue;
+            tally = p;
+            votes++;
+            if (votes >= 3) break;
+        }
+        free(buf);
+        if (votes) {
+            g_peb = tally;
+            LOGF("peb found by scan at %lx (%d teb vote(s))", tally, votes);
+            break;
+        }
+    }
+    fclose(f);
+}
+
+/* housekeeping called every preinstall tick: log BeingDebugged changes;
+ * zero it only with D2_ZEROBD (it may be a deliberate game canary —
+ * zeroing could itself read as tamper). */
+static void peb_housekeeping(void)
+{
+    if (!g_peb) return;
+    u8 bd = 0;
+    if (direct_peek(g_peb + 2, &bd, 1) == 0 && bd != 0) {
+        static u8 last_bd;
+        if (bd != last_bd) {
+            LOGF("PEB.BeingDebugged is %02x%s", bd,
+                 getenv("D2_ZEROBD") ? " — zeroing" : "");
+            last_bd = bd;
+        }
+        if (getenv("D2_ZEROBD")) {
+            u8 z = 0;
+            direct_poke(g_peb + 2, &z, 1);
+        }
+    }
+}
+
+/* ---- LDR notification + module churn diagnostics ----
+ * Run 69 death: wine reported "stack overflow" with ExceptionAddress at
+ * PE ntdll RVA 0x45b0e — inside call_ldr_notifications (RVA 0x459a0),
+ * wine's LDR_DLL_NOTIFICATION dispatcher (list head RVA 0x75470, entries
+ * {Flink,Blink,callback@0x10,context@0x18}).  A registered callback that
+ * re-enters the loader recurses until the stack dies.  Walk the callback
+ * list and the PEB module list every ~2s so the run log shows who
+ * registered and which module churns. */
+
+/* fwd: defined with the hook machinery below */
+static void *g_ntdll_base;
+static u64   g_ntdll_end;
+
+static void module_of(u64 va, char *out, size_t n)
+{
+    snprintf(out, n, "?%lx", (unsigned long)va);
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    char line[512], best[256] = "";
+    u64 bs = 0;
+    while (fgets(line, sizeof(line), f)) {
+        u64 s, e; char dash;
+        if (sscanf(line, "%lx%c%lx", &s, &dash, &e) != 3 || dash != '-')
+            continue;
+        if (s <= va && va < e && s >= bs) {
+            bs = s;
+            char *p = strrchr(line, '/');
+            if (p) {
+                char *q = strchr(p, '\n');
+                if (q) *q = 0;
+                snprintf(best, sizeof(best), "%s", p + 1);
+            }
+        }
+    }
+    fclose(f);
+    if (best[0])
+        snprintf(out, n, "%s+0x%lx", best, (unsigned long)(va - bs));
+}
+
+static void walk_ldr_notifications(void)
+{
+    if (!g_ntdll_base) return;
+    u64 head = (u64)(uintptr_t)g_ntdll_base + 0x75470;
+    u64 e = 0;
+    if (mem_peek(head, &e, 8)) return;
+    static u64 last[16];
+    static int last_n = -1;
+    u64 cbs[16] = {0};
+    int n = 0;
+    while (e != head && n < 16) {
+        if (e < 0x10000 || e > 0x7fffffffffffULL) { n = -1; break; }
+        u64 cb = 0, nx = 0;
+        if (mem_peek(e + 0x10, &cb, 8) || mem_peek(e, &nx, 8)) break;
+        cbs[n++] = cb;
+        e = nx;
+    }
+    if (n == last_n && !memcmp(cbs, last, sizeof(u64) * (n > 0 ? n : 1)))
+        return;
+    last_n = n;
+    memcpy(last, cbs, sizeof(last));
+    LOGF("ldr-notif list: %d callback(s)", n);
+    for (int i = 0; i < n; i++) {
+        char where[300];
+        module_of(cbs[i], where, sizeof(where));
+        LOGF("ldr-notif [%d] cb=%lx (%s)", i, cbs[i], where);
+    }
+}
+
+static void walk_ldr_modules(void)
+{
+    if (!g_peb) return;
+    u64 ldr = 0;
+    if (mem_peek(g_peb + 0x18, &ldr, 8) || !ldr) return;
+    u64 head = ldr + 0x10, e = 0;
+    if (mem_peek(head, &e, 8) || !e) return;
+    static char seen[96][28];
+    static int nseen, last_count = -1;
+    char news[600] = {0};
+    int n = 0;
+    while (e != head && n < 512) {
+        if (e < 0x10000 || e > 0x7fffffffffffULL) break;
+        u16 len = 0;
+        u64 buf = 0, nx = 0;
+        mem_peek(e + 0x58, &len, 2);
+        mem_peek(e + 0x60, &buf, 8);
+        if (buf && len && len < 92) {
+            u8 raw[92];
+            if (!mem_peek(buf, raw, len)) {
+                char name[28] = {0};
+                int m = 0;
+                for (int i = 0; i + 1 < len && m < 23; i += 2) {
+                    u8 c = raw[i];
+                    name[m++] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+                }
+                int known = 0;
+                for (int i = 0; i < nseen; i++)
+                    if (!strcmp(seen[i], name)) { known = 1; break; }
+                if (!known && nseen < 96) {
+                    snprintf(seen[nseen++], sizeof(seen[0]), "%s", name);
+                    size_t l = strlen(news);
+                    snprintf(news + l, sizeof(news) - l, " %s", name);
+                }
+            }
+        }
+        n++;
+        if (mem_peek(e, &nx, 8) || !nx) break;
+        e = nx;
+    }
+    if (n != last_count || news[0]) {
+        LOGF("ldr modules: count=%d%s%s", n, news[0] ? " new:" : "", news);
+        last_count = n;
+    }
+}
+
+/* ---- death-path interposition ----
+ * Run 69: the process vanished at ~150s with no hooked-syscall traffic,
+ * no kernel trap and no wine terminate-log.  Interpose the libc death
+ * paths and log the caller before forwarding, so a silent exit names
+ * itself.  External SIGKILL remains invisible here (by design). */
+static void death_log(const char *what, long code, void *ra)
+{
+    char where[300] = "unknown";
+    if (ra)
+        module_of((u64)(uintptr_t)ra, where, sizeof(where));
+    fprintf(stderr, "[lpcemu] DEATH-PATH %s(%ld) from %s\n", what, code, where);
+    LOGF("DEATH-PATH %s(%ld) from %s", what, code, where);
+}
+
+/* Runs 93-97: the game died SIGSYS on exit(60) with the filter's TRAP
+ * delivery landing on SIG_DFL — si_code SYS_SECCOMP in the core, handler
+ * never logging, rearm poll never seeing a replacement.  Something resets
+ * the SIGSYS disposition (sigaction) between our arm and the exit, faster
+ * than any poll.  Defend synchronously: PLT-level sigaction calls aimed at
+ * SIGSYS are faked as success without performing them; raw
+ * rt_sigaction(SIGSYS) is trapped by the seccomp filter and faked in the
+ * sigsys handler. */
+int sigaction(int signum, const struct sigaction *act, struct sigaction *old)
+{
+    static int (*real_sigaction)(int, const struct sigaction *,
+                                 struct sigaction *);
+    if (!real_sigaction)
+        real_sigaction = (int (*)(int, const struct sigaction *,
+                                  struct sigaction *))dlsym(RTLD_NEXT,
+                                                            "sigaction");
+    if (act && signum == SIGSYS && g_tripwire_armed &&
+        act->sa_sigaction != gate_sigsys_handler) {
+        LOGF("sigaction(SIGSYS -> %p) DROPPED (tripwire handler kept)",
+             (void *)(uintptr_t)act->sa_sigaction);
+        return 0;
+    }
+    if (real_sigaction)
+        return real_sigaction(signum, act, old);
+    return syscall(SYS_rt_sigaction, signum, act, old, sizeof(sigset_t));
+}
+
+void exit(int code)
+{
+    death_log("exit", code, __builtin_return_address(0));
+    static void (*real_exit)(int);
+    if (!real_exit)
+        real_exit = (void (*)(int))dlsym(RTLD_NEXT, "exit");
+    if (real_exit)
+        real_exit(code);
+    syscall(SYS_exit_group, code);
+    for (;;) syscall(SYS_exit, code);
+}
+
+void _exit(int code)
+{
+    death_log("_exit", code, __builtin_return_address(0));
+    syscall(SYS_exit_group, code);
+    for (;;) syscall(SYS_exit, code);
+}
+
+void abort(void)
+{
+    death_log("abort", -1, __builtin_return_address(0));
+    static void (*real_abort)(void);
+    if (!real_abort)
+        real_abort = (void (*)(void))dlsym(RTLD_NEXT, "abort");
+    if (real_abort)
+        real_abort();
+    for (;;) syscall(SYS_exit_group, 134);
+}
+
+/* log-only: who creates threads, and with which start address */
+static NTSTATUS wrap_NtCreateThreadEx(HANDLE *handle, ACCESS_MASK access,
+                                      OBJECT_ATTRIBUTES *attr, HANDLE proc,
+                                      void *start, void *arg, ULONG flags,
+                                      u64 zero_bits, u64 stack_sz,
+                                      u64 max_stack, void *attr_list)
+{
+    wine_capture_peb();
+    NTSTATUS st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *,
+                                  HANDLE, void *, void *, ULONG, u64,
+                                  u64, u64, void *))
+                   hook_orig_by_ssn(0x85))(handle, access, attr, proc, start,
+                                           arg, flags, zero_bits, stack_sz,
+                                           max_stack, attr_list);
+    LOGF("wrap_NtCreateThreadEx(proc=%p start=%p arg=%p flags=%x) -> %08x h=%p",
+         proc, start, arg, flags, st, handle ? *handle : 0);
+    return st;
+}
+
+/* ---- terminate-path forensics (the post-breakin self-destruct) ----
+ * fn_array slots hooked here are the GATE_REMAP destinations of the
+ * game's 22H2 SSNs: game 0x2c (NtTerminateProcess) -> wine stub 0xf7,
+ * game 0x52 (NtTerminateThread) -> wine stub 0xda.  Wine-internal
+ * terminates flow through the same slots, so caller RIP distinguishes
+ * game image (0x140xxxxxxx) / ntdll (0x6ffffffxxxxx) / lpcemu ELF.
+ * Log-only unless D2_NOTERM=1, which refuses process termination (and
+ * off-thread thread termination) outright. */
+static int g_noterm = -1;
+static int g_term_deny_logged;
+
+static NTSTATUS wrap_NtTerminateProcess(HANDLE handle, long exit_code)
+{
+    if (g_noterm < 0) g_noterm = getenv("D2_NOTERM") ? 1 : 0;
+    LOGF("NtTerminateProcess: caller=%p handle=%p code=%lx",
+         __builtin_return_address(0), handle, (long)exit_code);
+    if (g_noterm) {
+        /* The game must never die through this path (any code).  Other
+         * wine processes (explorer, services) exit with code 0 routinely
+         * — denying those wedges them in a retry storm (run 91: explorer
+         * looped NtTerminateProcess(-1,0) 9.6M times) — outside the game
+         * only the c0000005 suicide pattern is denied. */
+        int deny = g_game_image ||
+                   ((unsigned long)exit_code & 0xffffffffUL) == 0xc0000005UL;
+        if (deny) {
+            if (g_term_deny_logged < 50) {
+                g_term_deny_logged++;
+                LOGF("NtTerminateProcess: DENIED (D2_NOTERM, #%d, game=%d)",
+                     g_term_deny_logged, g_game_image);
+            }
+            return 0xC0000022; /* STATUS_ACCESS_DENIED */
+        }
+    }
+    u64 f = hook_orig_by_ssn(0x02c);
+    if (!f) return 0xC0000001;
+    return ((NTSTATUS (*)(HANDLE, long))f)(handle, exit_code);
+}
+
+static NTSTATUS wrap_NtTerminateThread(HANDLE handle, long exit_code)
+{
+    if (g_noterm < 0) g_noterm = getenv("D2_NOTERM") ? 1 : 0;
+    LOGF("NtTerminateThread: caller=%p handle=%p code=%lx",
+         __builtin_return_address(0), handle, (long)exit_code);
+    if (g_noterm) {
+        int off_thread = handle && handle != (HANDLE)-1 && handle != (HANDLE)-2;
+        int suicide = ((unsigned long)exit_code & 0xffffffffUL) == 0xc0000005UL;
+        if (g_game_image || off_thread || suicide) {
+            if (g_term_deny_logged < 50) {
+                g_term_deny_logged++;
+                LOGF("NtTerminateThread: DENIED (D2_NOTERM, #%d, game=%d)",
+                     g_term_deny_logged, g_game_image);
+            }
+            return 0xC0000022;
+        }
+    }
+    u64 f = hook_orig_by_ssn(0x053);
+    if (!f) return 0xC0000001;
+    return ((NTSTATUS (*)(HANDLE, long))f)(handle, exit_code);
+}
+
 static struct syscall_entry g_hooks[] = {
-    { "NtAcceptConnectPort",          0x002, emu_NtAcceptConnectPort },
-    { "NtReplyWaitReceivePort",       0x00b, emu_NtReplyWaitReceivePort },
-    { "NtReplyPort",                  0x00c, emu_NtReplyPort },
-    { "NtImpersonateClientOfPort",    0x01f, emu_NtImpersonateClientOfPort },
-    { "NtRequestWaitReplyPort",       0x022, emu_NtRequestWaitReplyPort },
-    { "NtReplyWaitReceivePortEx",     0x02b, emu_NtReplyWaitReceivePortEx },
-    { "NtReadRequestData",            0x054, emu_NtReadRequestData },
-    { "NtWriteRequestData",           0x057, emu_NtWriteRequestData },
-    { "NtCompleteConnectPort",        0x073, emu_NtCompleteConnectPort },
-    { "NtConnectPort",                0x074, emu_NtConnectPort },
-    { "NtCreatePort",                 0x081, emu_NtCreatePort },
-    { "NtListenPort",                 0x0a0, emu_NtListenPort },
-    { "NtRegisterThreadTerminatePort",0x0d1, emu_NtRegisterThreadTerminatePort },
-    { "NtSecureConnectPort",          0x0dd, emu_NtSecureConnectPort },
-    { "NtOpenProcess",                0x026, wrap_NtOpenProcess },
-    { "NtQuerySystemInformation",     0x036, wrap_NtQuerySystemInformation },
-    { "NtMapViewOfSection",           0x028, wrap_NtMapViewOfSection },
-    { "NtCreateSection",              0x04a, wrap_NtCreateSection },
-    { "NtDuplicateObject",            0x03c, wrap_NtDuplicateObject },
-    { "NtSetInformationProcess",      0x01c, wrap_NtSetInformationProcess },
-    { "NtOpenSection",                0x037, wrap_NtOpenSection },
-    { "NtCreateFile",                 0x055, wrap_NtCreateFile },
-    { "NtAllocateVirtualMemory",      0x018, wrap_NtAllocateVirtualMemory },
-    { "NtFreeVirtualMemory",          0x01e, wrap_NtFreeVirtualMemory },
-    { "NtProtectVirtualMemory",       0x050, wrap_NtProtectVirtualMemory },
+    /* LPC family — SSNs are Windows 10 22H2 (j00ru table), matching the
+     * game's tree.  is_lpc=1 hooks stay installed even with the gate SSN
+     * remap active (the remap table passes these through unchanged so the
+     * raw SSN reaches the hooked slot).  The wrap_* entries below are
+     * diagnostics only and are skipped while the remap is on.
+     * NtListenPort (22H2 0x105), NtRegisterThreadTerminatePort (0x16f) and
+     * NtSecureConnectPort (0x187) are OUTSIDE the game's tree (0..258) and
+     * cannot be hooked — the game listens via NtReplyWaitReceivePort. */
+    { "NtAcceptConnectPort",          0x002, emu_NtAcceptConnectPort, 0, 1 },
+    { "NtReplyWaitReceivePort",       0x00b, emu_NtReplyWaitReceivePort, 0, 1 },
+    { "NtReplyPort",                  0x00c, emu_NtReplyPort, 0, 1 },
+    { "NtImpersonateClientOfPort",    0x01f, emu_NtImpersonateClientOfPort, 0, 1 },
+    { "NtRequestWaitReplyPort",       0x022, emu_NtRequestWaitReplyPort, 0, 1 },
+    { "NtReplyWaitReceivePortEx",     0x02b, emu_NtReplyWaitReceivePortEx, 0, 1 },
+    { "NtReadRequestData",            0x054, emu_NtReadRequestData, 0, 1 },
+    { "NtWriteRequestData",           0x057, emu_NtWriteRequestData, 0, 1 },
+    /* SSN fields are WINE stub numbers.  The game resolves syscalls from
+     * the live ntdll at init (its tree max value = wine's stub count) and
+     * dispatches wine SSNs — the engine-page remap is a runtime identity
+     * table for exactly that reason.  The old 0x9e/0xa0/0xb8 entries were
+     * Win10-19045 numbers left over from the pre-identity design: with the
+     * identity table they point at NtInitializeNlsFiles/NtListenPort/
+     * NtOpenThread and the emu handlers can never fire.  0x73/0x74/0x81
+     * are wine's NtCompleteConnectPort/NtConnectPort/NtCreatePort. */
+    { "NtCompleteConnectPort",        0x073, emu_NtCompleteConnectPort, 0, 1 },
+    { "NtConnectPort",                0x074, emu_NtConnectPort, 0, 1 },
+    { "NtCreatePort",                 0x081, emu_NtCreatePort, 0, 1 },
+    { "NtListenPort",                 0x0a0, emu_NtListenPort, 0, 1 },
+    { "NtDebugActiveProcess",         0x08a, emu_NtDebugActiveProcess, 0, 1 },
+    { "NtCreateDebugObject",          0x0a6, emu_NtCreateDebugObject, 0, 1 },
+    { "NtRemoveProcessDebug",         0x0d4, emu_NtRemoveProcessDebug, 0, 1 },
+    { "NtCreateThreadEx",             0x085, wrap_NtCreateThreadEx, 0, 1 },
+    { "NtTerminateProcess",           0x02c, wrap_NtTerminateProcess, 0, 1 },
+    { "NtTerminateThread",            0x053, wrap_NtTerminateThread, 0, 1 },
+    { "NtOpenProcess",                0x026, wrap_NtOpenProcess, 0, 0 },
+    { "NtQuerySystemInformation",     0x036, wrap_NtQuerySystemInformation, 0, 0 },
+    { "NtMapViewOfSection",           0x028, wrap_NtMapViewOfSection, 0, 0 },
+    { "NtCreateSection",              0x04a, wrap_NtCreateSection, 0, 0 },
+    { "NtDuplicateObject",            0x03c, wrap_NtDuplicateObject, 0, 0 },
+    { "NtSetInformationProcess",      0x01c, wrap_NtSetInformationProcess, 0, 0 },
+    { "NtOpenSection",                0x037, wrap_NtOpenSection, 0, 0 },
+    { "NtCreateFile",                 0x055, wrap_NtCreateFile, 0, 1 },
+    { "NtAllocateVirtualMemory",      0x018, wrap_NtAllocateVirtualMemory, 0, 0 },
+    { "NtFreeVirtualMemory",          0x01e, wrap_NtFreeVirtualMemory, 0, 0 },
+    { "NtProtectVirtualMemory",       0x050, wrap_NtProtectVirtualMemory, 0, 0 },
 };
 
 static void *g_ntdll_base;
@@ -854,6 +3161,76 @@ static void spawn_fake_lsass(void)
     LOGF("spawned fake lsass.exe (unix pid %d)", p);
 }
 
+static void spawn_console_holder(void)
+{
+    /* The game's UI init opens \??\CONOUT$ (console output device symlink).
+     * No process in this session ever creates a wine console (all are GUI
+     * processes or detached CUI without an inherited console - the fake
+     * lsass gets unix-fd passthrough stdout, console_flags=0), so the
+     * symlink does not exist and the open returns INVALID_HANDLE right
+     * before the game thread dies (run 101 trace).  Keep a headless
+     * conhost+cmd alive so a console - and its \??\CONOUT$ - exists
+     * session-wide.  The holder inherits the game's WINEDEBUG, so its
+     * create_console call is visible in /tmp/d2_conhost.log. */
+    if (getenv("D2_NOCONSOLE")) return;
+    DIR *d = opendir("/proc");
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+            char pcmd[512] = {0};
+            char path[96];
+            snprintf(path, sizeof(path), "/proc/%.20s/cmdline", e->d_name);
+            FILE *f = fopen(path, "r");
+            if (f) { size_t n = fread(pcmd, 1, sizeof(pcmd) - 1, f); (void)n; fclose(f); }
+            if (strstr(pcmd, "conhost.exe") || strstr(pcmd, "system32/ping.exe") ||
+                strstr(pcmd, "system32/start.exe")) { closedir(d); LOGF("console holder already running (pid %.6s)", e->d_name); return; }
+        }
+        closedir(d);
+    }
+    char self[512] = {0};
+    ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (n <= 0) return;
+    self[n] = 0;
+    char *bin = strstr(self, "/lib/wine/");
+    if (!bin) return;
+    *bin = 0;
+    char wine64[600];
+    snprintf(wine64, sizeof(wine64), "%s/bin/wine64", self);
+    /* A CUI PE started on a unix terminal gets a tty-backed wine console
+     * (create_console -> \??\CONIN$/CONOUT$ symlinks); detached CUI PEs
+     * get NO console (runs 99-105: fake lsass/ping are console-less).
+     * conhost.exe takes no positional child command (run 103) and cmd's
+     * `start` did not pass CREATE_NEW_CONSOLE (run 105, flags=4 only), so
+     * host ping.exe directly on a pty: ping loops ~forever and the pty
+     * buffer self-throttles its output.  Run 104: a bare "cmd.exe" argv
+     * never reaches new_process - always pass the full prefix path. */
+    /* wine's start.exe (standalone PE, not cmd's builtin which passed
+     * flags=4 only in run 105) is the canonical console creator:
+     * CreateProcess(CREATE_NEW_CONSOLE) -> kernel32 spawns a headless
+     * conhost -> create_console -> \??\CONIN$/CONOUT$ symlinks exist
+     * session-wide.  ping.exe loops ~forever so the console stays. */
+    const char *pfx2 = getenv("WINEPREFIX");
+    if (!pfx2) pfx2 = "/home/marley/.local/share/bedrock-on-linux/compatdata/pfx";
+    char startp[700], pingp[700];
+    snprintf(startp, sizeof(startp), "%s/drive_c/windows/system32/start.exe", pfx2);
+    snprintf(pingp, sizeof(pingp), "%s/drive_c/windows/system32/ping.exe", pfx2);
+    pid_t p = fork();
+    if (p < 0) return;
+    if (p == 0) {
+        setsid();
+        int devnull = open("/tmp/d2_conhost.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); }
+        /* run 109: a unix path arg (leading '/') parses as an unknown
+         * option in start.exe; bare "ping.exe" resolves via the loader
+         * path (the fake lsass's bare "ping" worked in run 101). */
+        execl(wine64, wine64, startp, "/min", "ping.exe",
+              "-n", "100000", "127.0.0.1", (char *)NULL);
+        _exit(127);
+    }
+    LOGF("spawned console holder via start.exe (unix pid %d)", p);
+}
+
 static u64 hook_orig_by_ssn(u32 ssn)
 {
     for (size_t i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++)
@@ -865,13 +3242,28 @@ static void hook_all(void)
 {
     /* map the game's "driver channel" page at 0x7fff00003000: on Windows the
      * anti-cheat driver places its shared page right above KSH; under wine
-     * nothing maps there and the game's probe loop spins forever. */
-    {
-        void *p = mmap((void *)0x7fff00003000, 0x2000, PROT_READ | PROT_WRITE,
-                       MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        LOGF("channel page mmap(0x7fff00003000) -> %p errno=%d", p, p == MAP_FAILED ? errno : 0);
+     * nothing maps there and the game's probe loop spins forever. Skipped in
+     * reduced-hook mode: non-game processes need neither the channel page nor
+     * a fake lsass. */
+    if (!g_reduced_hooks) {
+        {
+            void *p = mmap((void *)0x7fff00003000, 0x2000, PROT_READ | PROT_WRITE,
+                           MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            LOGF("channel page mmap(0x7fff00003000) -> %p errno=%d", p, p == MAP_FAILED ? errno : 0);
+        }
+        /* runs 115/116: the game also derefs 0x7fff00000000+ (fault addr
+         * 0x7fff00000006, 0x...016, 0x...44b on the storming thread's
+         * stack): the driver-shared region starts 0x3000 BELOW the known
+         * channel page.  Map the whole span so the marshalled syscall
+         * buffers exist; content stays zero-filled for now. */
+        {
+            void *p = mmap((void *)0x7fff00000000, 0x3000, PROT_READ | PROT_WRITE,
+                           MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            LOGF("ksh-low page mmap(0x7fff00000000) -> %p errno=%d", p, p == MAP_FAILED ? errno : 0);
+        }
+        spawn_fake_lsass();
+        spawn_console_holder();
     }
-    spawn_fake_lsass();
     /* locate ntdll mappings and the syscall table */
     {
         FILE *fm = fopen("/proc/self/maps", "r");
@@ -917,6 +3309,38 @@ static void hook_all(void)
     int ok = 0;
     FILE *m = fopen("/proc/self/mem", "r+b");
     for (size_t i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {
+        /* With the gate SSN remap active the game's non-LPC calls land on
+         * wine's real handlers directly — keep the diagnostic wrap_*
+         * hooks off (they would hijack wine functions at Windows-numbered
+         * slots).  The LPC family hooks stay: the engine-page table is a
+         * runtime IDENTITY map (the game dispatches wine SSNs it resolved
+         * from live ntdll at init), so the game's raw wine SSN reaches
+         * the hooked slot directly and the port emulation handles the
+         * handshake end-to-end. */
+        if (getenv("D2_NO_LPCH")) continue;   /* diag: hooks off entirely */
+        /* D2_LPCH_ONLY=2,a0,b8: install only the listed LPC hooks.
+         * The debug-attach hooks (0x8a/0xa6/0xd4) install regardless —
+         * the attach comes from helper children, not the gated game. */
+        const char *only = getenv("D2_LPCH_ONLY");
+        int is_dbg_hook = (g_hooks[i].ssn == 0x8a || g_hooks[i].ssn == 0xa6 ||
+                           g_hooks[i].ssn == 0xd4 || g_hooks[i].ssn == 0x85);
+        if (only && only[0] && !is_dbg_hook) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s", only);
+            int found = 0;
+            for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+                u32 v = (u32)strtoul(tok, NULL, 16);
+                if (v == g_hooks[i].ssn) { found = 1; break; }
+            }
+            if (!found) continue;
+        }
+        /* Reduced-hook mode (non-game wine processes): only the debug-chain
+         * hooks (0x8a deny / 0xa6 / 0xd4) plus the two terminate wrappers
+         * (0x2c/0x53 — pass non-game exits, deny 0xc0000005). */
+        if (g_reduced_hooks && !(g_hooks[i].ssn == 0x8a || g_hooks[i].ssn == 0xa6 ||
+                                 g_hooks[i].ssn == 0xd4 || g_hooks[i].ssn == 0x2c ||
+                                 g_hooks[i].ssn == 0x53)) continue;
+        if (g_gate_remap && !g_hooks[i].is_lpc) continue;
         u64 entry_addr = g_fn_array + 8ULL * g_hooks[i].ssn;
         u64 cfn = 0;
         if (fseek(m, (long)entry_addr, SEEK_SET) < 0) continue;
@@ -946,6 +3370,8 @@ static void start_fake_client(void) { pthread_t t; pthread_create(&t, NULL, fake
 /* wrap: intercept CreatePort success to start the fake client */
 static NTSTATUS emu_NtCreatePort_hooked(HANDLE *handle, OBJECT_ATTRIBUTES *attr, ULONG info_len, ULONG data_len, ULONG *reserved)
 {
+    engine_maintain();
+    wine_capture_peb();
     NTSTATUS st = emu_NtCreatePort(handle, attr, info_len, data_len, reserved);
     if (st == STATUS_SUCCESS) pthread_once(&g_fc_once, start_fake_client);
     return st;
@@ -955,14 +3381,123 @@ static NTSTATUS emu_NtCreatePort_hooked(HANDLE *handle, OBJECT_ATTRIBUTES *attr,
 /* ---------------- init ---------------- */
 static int g_active;
 
+/* D2_PROBE_ALLOC: in-process diagnosis of the gate init's failing
+ * VirtualAlloc.  Calls the game's own wrapper and wine's fn[0x18]
+ * directly, dumps dispatcher state (no /proc EIO from inside), and
+ * repeats to distinguish transient from persistent failure.
+ * Every risky step is SIGSEGV/SIGILL-guarded: a probe fault must never
+ * kill the host process. */
+static __thread sigjmp_buf g_probe_env;
+static volatile int g_probe_armed;
+static void probe_fault(int sig)
+{
+    (void)sig;
+    if (g_probe_armed)
+        siglongjmp(g_probe_env, 1);
+    _exit(42);
+}
+
+static void *probe_alloc_thread(void *arg)
+{
+    (void)arg;
+    if (!getenv("D2_PROBE_ALLOC")) return NULL;
+    for (int i = 0; i < 2000; i++) {
+        u16 mz = 0;
+        if (mem_peek(0x140000000ULL, &mz, 2) == 0 && mz == 0x5A4D) break;
+        usleep(10000);
+    }
+    usleep(2000000);    /* let the game's own init run first */
+    struct sigaction sa, old_segv, old_ill, old_bus, old_sys;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = probe_fault;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &old_segv);
+    sigaction(SIGILL, &sa, &old_ill);
+    sigaction(SIGBUS, &sa, &old_bus);
+    sigaction(SIGSYS, &sa, &old_sys);
+    u64 frame = 0;
+    long ar = syscall(158 /*SYS_arch_prctl*/, 0x1004 /*ARCH_GET_GS*/, &frame);
+    LOGF("probe: ARCH_GET_GS -> %ld gs_base=%lx", ar, frame);
+    for (int round = 0; round < 8; round++) {
+        if (g_fn_array) {
+            static const u32 ssns[4] = {0x18, 0x2, 0xa0, 0xb8};
+            for (int k = 0; k < 4; k++) {
+                u64 cfn = 0;
+                mem_peek(g_fn_array + 8ULL * ssns[k], &cfn, 8);
+                u8 code[16] = {0};
+                if (cfn) mem_peek(cfn, code, sizeof(code));
+                LOGF("probe: fn[%02x] = %lx  %02x %02x %02x %02x %02x %02x %02x %02x",
+                     ssns[k], cfn, code[0], code[1], code[2], code[3],
+                     code[4], code[5], code[6], code[7]);
+            }
+        }
+        u64 base = 0;
+        g_probe_armed = 1;
+        if (sigsetjmp(g_probe_env, 1) == 0) {
+            base = ((u64 (*)(u64, u64, u32, u32))0x1400b08c4ULL)(0, 0x1000, 0x3000, 4);
+            LOGF("probe: game wrapper -> base=%lx (round %d)", base, round);
+        } else {
+            LOGF("probe: game wrapper CRASHED (round %d)", round);
+        }
+        u64 sz = 0x2000;
+        void *bp = NULL;
+        NTSTATUS st2 = 0xC0000001;
+        u64 cfn = 0;
+        if (g_fn_array && !mem_peek(g_fn_array + 8ULL * 0x18, &cfn, 8) && cfn) {
+            if (sigsetjmp(g_probe_env, 1) == 0) {
+                st2 = ((NTSTATUS (*)(HANDLE, void **, void **, u64 *, u32, u32))
+                       cfn)((HANDLE)-1, &bp, NULL, &sz, 0x3000, 4);
+                LOGF("probe: wine fn[0x18] direct -> st=%x base=%lx",
+                     st2, (u64)(uintptr_t)bp);
+            } else {
+                LOGF("probe: wine fn[0x18] direct CRASHED");
+            }
+        }
+        g_probe_armed = 0;
+        u64 gp = 0, gb = 0;
+        u8 fl = 0;
+        mem_peek(GATE_PTR_ADDR, &gp, 8);
+        mem_peek(GATE_BASE_ADDR, &gb, 8);
+        mem_peek(GATE_FLAG_ADDR, &fl, 1);
+        LOGF("probe: gate_ptr=%lx gate_base=%lx flag=%x", gp, gb, fl);
+        if (base) break;
+        sleep(2);
+    }
+    sigaction(SIGSEGV, &old_segv, NULL);
+    sigaction(SIGILL, &old_ill, NULL);
+    sigaction(SIGBUS, &old_bus, NULL);
+    sigaction(SIGSYS, &old_sys, NULL);
+    park_thread();
+}
+
+
 static void *hook_thread(void *arg)
 {
     (void)arg;
-    /* wait for ntdll.so AND the game PE image to be mapped. Wine re-execs
-     * during startup, so the constructor fires before the cmdline shows the
-     * game exe; gate on maps instead. Non-game wine processes never match.
-     * NOTE: the game image maps as "/dev/shm/bol-* (deleted)" - the exe
-     * filename never appears in maps, so also check cmdline. */
+    int is_game_map_ready = 0;
+    /* Decide the mode from the cmdline BEFORE waiting: argv names the exe
+     * this wine process runs. The game — and protection children that
+     * re-run the game exe — carry Dungeons-WinGDK-Shipping.exe in argv;
+     * wineboot, services, explorer and other wine children do not. The
+     * game image itself maps ~2s after the wine process starts, so "is it
+     * mapped now" cannot discriminate at hook time. */
+    int cmd_game = 0;
+    char cmd[1024] = {0};
+    {
+        FILE *cf = fopen("/proc/self/cmdline", "rb");
+        size_t n = 0;
+        if (cf) { n = fread(cmd, 1, sizeof(cmd) - 1, cf); fclose(cf); }
+        for (size_t k = 0; k < n; k++)
+            if (cmd[k] == '\0') cmd[k] = ' ';
+        if (strstr(cmd, "Dungeons-WinGDK-Shipping.exe")) cmd_game = 1;
+    }
+    LOGF("hook-thread: up tid=%d cmd_game=%d cmd=%.70s",
+         (int)syscall(SYS_gettid), cmd_game, cmd);
+    /* wait for ntdll.so (and, for the game path, the game PE image) to be
+     * mapped. Wine re-execs during startup, so the constructor fires before
+     * the game image maps. NOTE: the game image maps as
+     * "/dev/shm/bol-* (deleted)" - the exe filename never appears in maps. */
+    int ntdll_up = 0;
     for (int i = 0; i < 2000; i++) {
         FILE *f = fopen("/proc/self/maps", "r");
         char line[512];
@@ -972,19 +3507,73 @@ static void *hook_thread(void *arg)
             if (strstr(line, "Dungeons-WinGDK-Shipping.exe") ||
                 strstr(line, "/dev/shm/bol-"))
                 game = 1;
-            if (found && game) break;
+            if (found) break;
         }
         if (f) fclose(f);
-        if (found && game) break;
+        is_game_map_ready = game;
+        ntdll_up = found;
+        if (found) break;
         usleep(5000);
+    }
+    if (!ntdll_up) park_thread();
+    /* Wine process that will never host the game (cmdline names no game
+     * exe and the image never mapped): reduced hook set right away — the
+     * protection's helper children need the 0x8a denial within tens of ms
+     * of their start. */
+    if (!cmd_game && !is_game_map_ready) {
+        g_reduced_hooks = 1;
+        usleep(50000);
+        LOGF("hook-thread: reduced install tid=%d", (int)syscall(SYS_gettid));
+        hook_all();
+        park_thread();
+    }
+    /* cmd_game but the image is not mapped yet (the game's own wine
+     * process ~2s into boot): wait for it, then take the full game path. */
+    if (cmd_game) spawn_console_holder();
+    for (int i = 0; i < 2000 && !is_game_map_ready; i++) {
+        FILE *f = fopen("/proc/self/maps", "r");
+        char line[512];
+        while (f && fgets(line, sizeof(line), f)) {
+            if (strstr(line, "Dungeons-WinGDK-Shipping.exe") ||
+                strstr(line, "/dev/shm/bol-")) {
+                is_game_map_ready = 1;
+                break;
+            }
+        }
+        if (f) fclose(f);
+        if (is_game_map_ready) break;
+        usleep(5000);
+    }
+    if (!is_game_map_ready) {
+        LOGF("hook-thread: image wait timeout, reduced fallback tid=%d",
+             (int)syscall(SYS_gettid));
+        g_reduced_hooks = 1;
+        hook_all();
+        park_thread();
     }
     /* give the loader a moment to finish mapping */
     usleep(50000);
+    LOGF("hook-thread: maps ready, installing tid=%d game=1",
+         (int)syscall(SYS_gettid));
+    /* Neuter the tamper sweep's int3 self-destruct before anything else
+     * can spawn the breakin thread (PE ntdll.dll is mapped by now). */
+    nopbreak_patch();
     /* install hooks; NtCreatePort is hooked to the wrapper that also
      * starts the fake client */
     g_hooks[10].emu = emu_NtCreatePort_hooked; /* index of NtCreatePort */
     hook_all();
-    return NULL;
+    /* pre-install the VEH syscall gate page (see gate_preinstall_thread) */
+    {
+        pthread_t gt;
+        if (pthread_create(&gt, NULL, gate_preinstall_thread, NULL) == 0)
+            pthread_detach(gt);
+    }
+    {
+        pthread_t pt;
+        if (pthread_create(&pt, NULL, probe_alloc_thread, NULL) == 0)
+            pthread_detach(pt);
+    }
+    park_thread();
 }
 
 __attribute__((constructor))
@@ -998,7 +3587,7 @@ static void lpcemu_init(void)
             char cmd[1024] = {0};
             FILE *f = fopen("/proc/self/cmdline", "r");
             if (f) { size_t n = fread(cmd, 1, sizeof(cmd) - 1, f); (void)n; fclose(f); }
-            fprintf(pf, "pid=%d emu=%s log=%s preload=%s cmd=%.200s\n",
+            fprintf(pf, "pid=%d emu=%s log=%s preload=%s cmd=%.400s\n",
                     getpid(),
                     getenv("D2_LPCEMU") ? getenv("D2_LPCEMU") : "-",
                     getenv("D2_LPCEMU_LOG") ? getenv("D2_LPCEMU_LOG") : "-",
@@ -1013,11 +3602,32 @@ static void lpcemu_init(void)
     char cmd[1024] = {0};
     FILE *f = fopen("/proc/self/cmdline", "r");
     if (f) { size_t n = fread(cmd, 1, sizeof(cmd) - 1, f); (void)n; fclose(f); }
+    /* NUL-separated argv -> spaces so the full command (the exe being run
+     * by wine children) is visible in the logs; %.200s on the raw buffer
+     * stopped at the first NUL and hid every wine child's identity */
+    for (char *p = cmd; p < cmd + sizeof(cmd) - 1; p++)
+        if (*p == '\0') {
+            char *end = p;
+            while (end < cmd + sizeof(cmd) - 1 && *end == '\0')
+                *end++ = ' ';
+            if (end >= cmd + sizeof(cmd) - 1 || !*end)
+                break;
+            p = end - 1;
+        }
     g_active = 1;
     const char *log = getenv("D2_LPCEMU_LOG");
     if (log) g_log = fopen(log, "a");
+    LOGF("lpcemu active pid=%d cmd=%.80s", (int)getpid(), cmd);
     pthread_t t;
     pthread_create(&t, NULL, hook_thread, NULL);
+    /* gate preinstall runs its own MZ-gated loop, so it can start in every
+     * D2_LPCEMU process; it no-ops where the game image is not mapped and
+     * must not wait for hook_thread's full maps scan */
+    {
+        pthread_t gt;
+        if (pthread_create(&gt, NULL, gate_preinstall_thread, NULL) == 0)
+            pthread_detach(gt);
+    }
 }
 
 __attribute__((destructor))

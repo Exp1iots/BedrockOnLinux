@@ -6,7 +6,7 @@
 # Usage: D2_NT_ACP=C0000008 bash d2_retry_launch.sh [logfile-prefix]
 cd ~/Nextcloud/Code/BedrockOnLinux || exit 1
 PREFIX="${1:-/tmp/d2_ntacp_run}"
-for i in 1 2 3 4 5 6; do
+for i in $(seq 1 "${D2_ATTEMPTS:-6}"); do
   echo "=== attempt $i ==="
   pkill -9 -f 'd2_comb[o]' 2>/dev/null
   pkill -9 -f 'bedrock-on-linu[x] play' 2>/dev/null
@@ -35,10 +35,19 @@ for i in 1 2 3 4 5 6; do
   for t in $(seq 1 15); do
     sleep 5
     state=$(grep -m1 'gate state at patch' "$PREFIX$i.log" 2>/dev/null)
-    [ -n "$state" ] && break
+    # accept ptr=0 always; with D2_ACCEPT_ANY accept the first non-empty
+    # state (ptr may be non-zero when the init's alloc ran post-resume)
+    if [ -n "$state" ]; then
+      if echo "$state" | grep -q 'ptr=0000000000000000' || [ -n "$D2_ACCEPT_ANY" ]; then
+        break
+      fi
+      state=""
+    fi
+    [ $t -eq 15 ] && [ -n "$D2_ACCEPT_ANY" ] && state=$(grep -m1 'gate state at patch' "$PREFIX$i.log" 2>/dev/null)
   done
   echo "$state"
-  if echo "$state" | grep -q 'ptr=0000000000000000'; then
+  if echo "$state" | grep -q 'ptr=0000000000000000' || \
+     { [ -n "$state" ] && [ -n "$D2_ACCEPT_ANY" ]; }; then
     sleep 10
     alive=$(for p in /proc/[0-9]*; do
       exe=$(readlink "$p/exe" 2>/dev/null)
@@ -51,7 +60,7 @@ for i in 1 2 3 4 5 6; do
     nohup env WINEPREFIX="$HOME/.local/share/bedrock-on-linux/compatdata/pfx" \
       WINEDEBUG=-all \
       "$HOME/.local/share/bedrock-on-linux/proton/GDK-Proton-xuser/files/bin/wine64" \
-      "$HOME/.local/share/bedrock-on-linux/compatdata/pfx/drive_c/lpctest/lass.exe" \
+      "$HOME/.local/share/bedrock-on-linux/compatdata/pfx/drive_c/lpctest/lsass.exe" \
       /c ping -n 100000 127.0.0.1 >/dev/null 2>&1 &
     echo "lass spawned (pid $!)"
     wait $LAUNCHER
