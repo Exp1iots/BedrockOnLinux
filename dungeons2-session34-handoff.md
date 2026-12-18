@@ -81,34 +81,47 @@ and the r9 truth were established. The diag is NOT in the .so — a fresh boot
 has the clean v2 stub. Hexstrings for both patches are in the commit history
 and the session transcript if needed again.
 
-## Current state of the lab (pid 2116047)
+## Current state at close-out
 
-- dlseq=2243 (frozen there since the grant; utime creeping — light activity).
-- console-task state var 0x14b3187c8 = 0 (reset for re-entry; trampoline owns
-  console alloc now). Diag patch still installed in the live stub (harmless,
-  preserves behavior).
+- The lab (pid 2116047) survived with dlseq=2243 (frozen since the grant;
+  utime creeping = light activity), console-task state var 0x14b3187c8 = 0
+  (reset for re-entry; trampoline owns console alloc), diag recorder still in
+  its live stub (harmless, live-only). **Killed at close-out**
+  (`--cleanup-only`, 19 procs, /dev/shm clean) — run 170 boots fresh with the
+  clean v2 stub (no diag patch).
 - Run-168's game died on its own at ~220s mid-spin (no STUCKPARK/DERAIL lines;
   not investigated — the v2 fix eliminates that spin entirely).
 
 ## Next steps (in order)
 
-1. **Watch the lab OR run 170** (`python3 d2_harness.py 170`): the next gates
-   after AllocConsole are CONOUT$/stdio handle wiring, then the lsass.exe
-   helper handshake, then a rendered frame. Watch dlseq past 0x8c3, the
+1. **Run 170** (`python3 d2_harness.py 170`): watch dlseq past 0x8c3, the
    console-task state var, and lpcemu.log (grep trampoline/console/CONOUT/
-   lsass from the offset file; never cat).
-2. If dlseq stalls at 2243: read the walk-loop exit path
-   (0x147ebdd58: `cmp [0x14b319c00],r13; jne 0x147ebddaf`) and what the game
-   does with g3 next — the arena base is now real, so subsequent
-   arena-relative structures (the section view at arena+0xfc8 candidate
-   0x1f96f951fc8) become reachable; check whether lpcemu's LPC/shm machinery
-   logs anything now (session-33's "nothing logged" question).
-3. The fake's documented risk stands: any SSN-0x18 alloc with size exactly
-   0x1001000 gets granted ARENA_LO again. If the game later re-reserves
-   another arena with that size, revisit (e.g. one-shot: after first grant,
-   swap the fake to fall through).
-4. Commit as work completes; update this handoff; kill the lab with
-   `python3 d2_harness.py --cleanup-only` before any fresh run.
+   lsass from the offset file; never cat). Decision rule: dlseq moves past
+   0x8c3 -> follow the new gate in the log; frozen at 0x8c3 -> read the
+   walk-exit path (0x147ebdd58: `cmp [0x14b319c00],r13; jne 0x147ebddaf`)
+   and what consumes g3 next.
+2. **Section-view anchoring against the granted base**: the harness's view
+   candidate = arena+0xfc8 (0x1f96f951fc8-shaped); check whether lpcemu's
+   LPC/shm machinery logs anything now that the arena is real (session-33's
+   "nothing logged" question).
+3. **CONOUT$/stdio handles**: verify what the trampoline's AllocConsole path
+   produced (handles visible to the game); then look for the lsass.exe
+   helper handshake in the wine trace (minecraft.log, grep only).
+4. Only if a later re-reserve with size exactly 0x1001000 appears: make the
+   grant one-shot (after the first FAKECNT increment, fall through to wine).
+
+## How much is left
+
+- DONE: tails carry live wine SSNs; alloc path decoded; walk exits via the
+  size-signature grant; 16MB arena reservation real (run 169); console
+  trampoline armed + kernel32!AllocConsole fired returning 1.
+- NEXT (sized — run 170 + watch/grep exists): advance past dlseq=0x8c3;
+  CONOUT$/stdio handle wiring; lsass.exe helper handshake.
+- LATER (unsized): a rendered game frame — depends on how much GPU/XALIA
+  work hides behind the handshake.
+- UNCHARTED (unsized, no estimate possible): the Blockintosh port — nothing
+  beyond "port what works" exists; its size is unknown until a frame renders
+  on Linux.
 
 ## Key offsets (unchanged unless noted)
 
