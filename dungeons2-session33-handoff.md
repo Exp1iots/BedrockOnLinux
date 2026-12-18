@@ -111,6 +111,15 @@ wine's ntdll (not lpcemu) is what faults reading it.
    addr2line -e with the load bias 0x75edf3529000).  It reads [rcx] as a code/
    object pointer — likely the ALPC/section connect path.  That tells us which
    game call should have mapped the view.
+   POST-SESSION PARTIAL ANSWER (via the new `d2_stubsnap.py --symbolize` +
+   objdump): 0x61c40 is inside **NtQueryInformationThread** (symbol 0x617f0;
+   next symbol NtSetInformationThread 0x623d0).  The instruction AT 0x61c40 is
+   `mov $0x2,%edi; call sysconf` — no memory read — so the reported rip is
+   most likely a RETURN address just after a faulting call inside
+   NtQueryInformationThread's page-size path (or the recorded bias drifted).
+   Working theory: a game thread issued QueryInformationThread with a buffer
+   or thread object inside the un-reserved arena.  Disassemble 0x617f0-0x623d0
+   and find the [rcx] dereference to pin the exact site.
 2. **Align-UP experiment (2-line change)**: in the stub align block, round
    *rdx UP to 64K instead of down (`and r11,~0xffff` then add 0x10000 if the
    low bits were lost — or compute via `mov r11,[rdx]; add r11,0xffff; and
@@ -171,7 +180,8 @@ wine's ntdll (not lpcemu) is what faults reading it.
 
 ## Runbook (unchanged, verified again x4 this session)
 Two background procs (tools.process.start works well): watcher
-`python3 -u /tmp/d2_gp_watch.py > /tmp/d2_watchNNN.log 2>&1` + launcher
+`python3 -u d2_gp_watch.py > /tmp/d2_watchNNN.log 2>&1` (repo copy is
+canonical now — see Tooling below) + launcher
 `D2_LPCEMU=1 D2_NOWATCH=1 D2_NOSTATIC=1 D2_LPCEMU_LOG=/tmp/lpcemu.log D2_VC=1
 D2_FIX_TEB=1 D2_NOTERM=1 D2_ATTEMPTS=1 D2_WINEDEBUG=+seh,+server D2_NODIAG=1
 D2_LPCH_ONLY=2,b,c,1f,22,2b,33,54,55,57,73,74,81,a0,2c,53 D2_LETALONE=1
@@ -179,3 +189,37 @@ D2_ACCEPT_ANY=1 D2_IMM_CALL=1 D2_NONULLPATCH=1 bash d2_retry_launch.sh
 /tmp/d2_runNNN > /tmp/d2_runNNN.out 2>&1` (cwd=repo root).  D2_LETALONE=1 and
 D2_NOSTATIC=1 MUST stay; NO D2_NOCONSOLE.  Commit as work completes; no
 pull-first needed (upstream fully merged).  DIAG[123]=0 = healthy path.
+One-step alternative for the whole loop: `python3 d2_harness.py NNN` (below).
+
+## Tooling added for session 34 (post-handoff, tested offline + on decoys)
+All no-ptrace (/proc/mem + nm/objdump only), same conventions as the rest of
+the d2_* set:
+- `d2_harness.py TAG` — the hand-driven loop as one command: preflight (md5
+  repo-vs-deployed lpcemu.so; lpcemu.log offset file), starts watcher +
+  launcher with the exact runbook env line, finds the game pid (wine-preloader
+  + Shipping.exe cmdline), polls engine page + game globals (incl. PARKREG and
+  the arena globals 0x14B3128F0/F8/898/890), detects PARKED / DEAD / STALLED
+  (dlseq+TAILN frozen) / TIMEBOXED, then snapshots engine page, maps, arena/
+  section analysis to /tmp/d2_snap_TAG_* + /tmp/d2_harness_TAG.{json,txt}.
+  DEFAULT leaves the frozen game alive as a lab and prints poke/diff/stub/kill
+  hints; `--kill` cleans up instead; `--cleanup-only` kills the d2 tree any
+  time; `--memdiff SPEC...` runs post-freeze region diffs; `--preflight-only`
+  verifies without launching; `--env K=V` passes experiment env vars.
+  The LIVE LAUNCH PATH IS NOT EXERCISED YET — the first session-34 run is its
+  smoke test; fall back to the manual two-proc loop above if it misbehaves.
+- `d2_memdiff.py PID ADDR:LEN[:LABEL]...` — qword snapshot-diff across
+  iterations; the "what is the parked/spinning thread polling" instrument.
+- `d2_stubsnap.py PID dump ADDR... [--disasm]` — heap-stub dumps clamped to
+  the containing mapping (reads that straddle unmapped holes fail — this
+  bit us once already); `PID scan-stack ADDR:LEN` — find stack qwords pointing
+  into exec anon/[heap]/shm mappings (frame reconstruction without ptrace);
+  `--symbolize SO VA --bias B` — nm -D nearest-symbol resolver for rips inside
+  wine .so files (produced the NtQueryInformationThread lead above).
+- `d2_gp_watch.py` — the session-30/33 watcher promoted from /tmp into the
+  repo VERBATIM (md5 64290b79e50eb065c513a06d5d8507bc); /tmp copies die on
+  reboot.  Point D2_WRUN at the run tag as before.
+- Kill-loop note: `d2_harness.py --cleanup-only` reimplements the python
+  /proc walk (self+ancestors excluded, rescan excluded too — a bash `case`
+  loop matches its own cmdline; verified the rescan no longer false-reports
+  the harness's own ancestor shell).
+
