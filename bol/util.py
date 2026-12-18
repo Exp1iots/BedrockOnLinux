@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from . import filelock
 from .config import (
     APP,
     CACHE,
@@ -223,11 +224,12 @@ def save_settings(s):
     except OSError:
         pass
     lock_path = DATA / ".settings.lock"
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    lock_fd = os.open(filelock.lock_path(lock_path),
+                      os.O_CREAT | os.O_RDWR, 0o600)
     staged = None
     try:
-        os.chmod(lock_path, 0o600)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        os.fchmod(lock_fd, 0o600)
+        filelock.flock(lock_fd, fcntl.LOCK_EX, lock_path)
         payload = s
         loaded = getattr(s, "_loaded", None)
         if loaded is not None:
@@ -254,7 +256,7 @@ def save_settings(s):
         if staged is not None:
             staged.unlink(missing_ok=True)
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            filelock.flock(lock_fd, fcntl.LOCK_UN, lock_path)
         finally:
             os.close(lock_fd)
 
@@ -631,11 +633,11 @@ def install_lock(path):
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(filelock.lock_path(path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                filelock.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, path)
                 break
             except OSError as exc:
                 if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
@@ -672,6 +674,10 @@ NETWORK_FAILURE_REASONS = (
 _DOWNLOAD_FAILURE_REASONS = (
     (re.compile(r"Tunnel connection failed"),
      "the proxy this session uses refused to connect to {host}"),
+    # A server that is there and cannot serve for now (#499): first, so
+    # that it is what a busy answer is said as.
+    (re.compile(r"HTTP Error (429|50[0234])"),
+     "{host} is busy right now (HTTP error {code}), so try again later"),
     (re.compile(r"HTTP Error (\d{3})"),
      "{host} answered with HTTP error {code}"),
 ) + NETWORK_FAILURE_REASONS
@@ -757,12 +763,39 @@ def download_first(urls, dest, label=None, *, fetch=None, missing_ok=False,
     return fetch(last, dest, label, **kwargs)
 
 
+class DownloadFailed(BolError):
+    """A download the network did not finish. ``dropped`` is True when the
+    connection kept dropping, False when the server refused it; ``answer``
+    is what it last said. The message is the one die() gave, which callers
+    and the log keep reading."""
+
+    def __init__(self, message, dropped, answer):
+        super().__init__(message)
+        self.dropped, self.answer = dropped, answer
+        self.reported = True
+        self.player_fixable = False
+
+
+def _download_failed(message, dropped, answer):
+    from .log import err  # noqa: PLC0415 - die()'s own report
+    err(message)
+    return DownloadFailed(message, dropped, answer)
+
+
+class EmptyDownload(BolError):
+    """A server that answered with an empty file: "200 OK" and
+    "Content-Length: 0", or no body at all."""
+
+
 def download(url, dest: Path, label=None, progress=None, attempts=5,
-             missing_ok=False):
+             missing_ok=False, refuse_empty=False):
     """Download `url` to `dest`, resuming and retrying a dropped connection.
 
     With `missing_ok`, a file the server does not have raises AssetMissing,
-    quietly, for the caller to try another address (download_first). The
+    quietly, for the caller to try another address (download_first). With
+    `refuse_empty`, for a caller with no checksum to hold the file to, an
+    empty answer raises EmptyDownload and leaves nothing behind: it was
+    saved as the file asked for, a DLL of 0 bytes handed to the game. The
     caller's download_hooks() are heard throughout: a stop before each
     attempt, after each chunk and through the wait between two attempts,
     and where the download goes before its first byte.
@@ -819,6 +852,10 @@ def download(url, dest: Path, label=None, progress=None, attempts=5,
                     raise http.client.IncompleteRead(b"", total - got)
             if IS_TTY:
                 print()
+            if refuse_empty and got == 0:
+                tmp.unlink(missing_ok=True)
+                raise EmptyDownload(f"The server at {host} sent an empty "
+                                    f"file for {label}.")
             tmp.replace(dest)
             return dest
         except urllib.error.HTTPError as e:
@@ -828,7 +865,8 @@ def download(url, dest: Path, label=None, progress=None, attempts=5,
             elif e.code == 404 and missing_ok:
                 raise AssetMissing(f"Not published: {url}") from e
             elif e.code < 500:
-                die(f"Download failed: {url}\n{e}")
+                raise _download_failed(f"Download failed: {url}\n{e}",
+                                       False, str(e))
             else:
                 last_err = e
         except _RETRYABLE as e:
@@ -849,7 +887,9 @@ def download(url, dest: Path, label=None, progress=None, attempts=5,
             if on_retry:
                 on_retry(host, attempt, attempts - 1)
             _pause(wait)
-    die(f"Download failed after {attempts} attempts: {url}\n{last_err}")
+    raise _download_failed(
+        f"Download failed after {attempts} attempts: {url}\n{last_err}",
+        True, str(last_err))
 
 
 def _fetch_with_fallback(cache_file, url, ttl=3600):

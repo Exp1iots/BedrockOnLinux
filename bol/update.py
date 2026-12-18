@@ -5,7 +5,7 @@ install; PLANS says what an update is for it:
 
   kind      asset      how
   appimage  .AppImage  swap the file (delta through appimageupdatetool)
-  file      .pyz       swap the file
+  file      .pyz       swap the file once no launcher runs from it
   deb       .deb       hand the checked package to apt/dpkg through pkexec
   rpm       .rpm       hand the checked package to dnf/zypper/rpm
   flatpak, nix, git, system    not ours to replace: say who updates it
@@ -26,6 +26,7 @@ Whatever the kind, the same three things hold:
 
 import glob
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -39,7 +40,7 @@ from pathlib import Path
 from . import rollback
 from .config import CACHE, FLATPAK_APP_ID, PRETTY, SELF_REPO, VERSION
 from .log import BolError
-from .util import asset_url, download, gh_latest, gh_releases
+from .util import DownloadFailed, asset_url, download, gh_latest, gh_releases
 from .xdg_migration import is_flatpak
 
 # The name the release's .deb and .rpm install the launcher under.
@@ -232,11 +233,21 @@ def update_kind():
     if (package.parent.name in ("site-packages", "dist-packages")
             or p.parent == package):
         return package_format() or "system"
-    if str(p).startswith(("/usr/", "/app/", "/bin/")) or not os.access(p, os.W_OK):
-        # Packaged or read-only. The release's own .deb and .rpm can be
-        # updated from here, through the package manager that installed
-        # them (#294); anything else is left to whoever packaged it.
+    if str(p).startswith(("/usr/", "/app/", "/bin/")):
+        # Packaged. The release's own .deb and .rpm can be updated from
+        # here, through the package manager that installed them (#294);
+        # anything else is left to whoever packaged it.
         return package_format() or "system"
+    if package.parent == p:
+        # A .pyz: the package is inside the file argv[0] names. Whether the
+        # file itself may be written is beside the point -- the update is
+        # renamed over it -- and a folder that may not be written is said
+        # as such by _swap_update. It was "Installed from a package —
+        # update with your package manager", of a file no package manager
+        # ever installed.
+        return "file"
+    if not os.access(p, os.W_OK):
+        return package_format() or "system"   # read-only: not ours
     return "file"                          # a plain user-writable script
 
 
@@ -314,6 +325,22 @@ def _expected_sha256(rel, name, progress=None):
     return None
 
 
+def _not_downloaded(rel, exc):
+    """Why release `rel` could not be downloaded, for the player.
+
+    It was download()'s own message on the status line: "Download failed
+    after 5 attempts: <url>", then on a line of its own "IncompleteRead(0
+    bytes read, 133360 more expected)".
+    """
+    if exc.dropped:
+        return (f"v{rel['version']} could not be downloaded: the connection "
+                f"kept dropping. v{VERSION} is kept; update again later, and "
+                "the download goes on from where it stopped.")
+    return (f"v{rel['version']} could not be downloaded: the server answered "
+            f"“{exc.answer}”. v{VERSION} is kept; update again later, or "
+            f"download it from {rel['url']}.")
+
+
 def _fetch_checked(rel, url, name, target, progress=None, delta=None):
     """Download release asset `name` to `target`; an error message, or None.
 
@@ -325,7 +352,10 @@ def _fetch_checked(rel, url, name, target, progress=None, delta=None):
     downloading it whole; what it produces is checked like a download, and
     discarded for a full one when it does not match.
     """
-    expected = _expected_sha256(rel, name, progress)
+    try:
+        expected = _expected_sha256(rel, name, progress)
+    except DownloadFailed as exc:
+        return _not_downloaded(rel, exc)
     if not expected:
         return (f"Release v{rel['version']} lists no checksum for {name}, so "
                 f"it was not installed — download it from {rel['url']}")
@@ -337,7 +367,10 @@ def _fetch_checked(rel, url, name, target, progress=None, delta=None):
         except Exception:
             pass
         target.unlink(missing_ok=True)
-    download(url, target, label=name, progress=progress)
+    try:
+        download(url, target, label=name, progress=progress)
+    except DownloadFailed as exc:
+        return _not_downloaded(rel, exc)
     if _sha256(target) != expected:
         target.unlink(missing_ok=True)
         return (f"The downloaded {name} does not match the release's "
@@ -356,6 +389,10 @@ def _staging(dest, rel):
     leftovers = [dest.with_name(f"{dest.name}.new"),
                  dest.with_name(f"{dest.name}.new.part")]
     leftovers += dest.parent.glob(f".{glob.escape(dest.name)}.*.new.part")
+    # An update install_waiting took and never put in place: it stopped
+    # between the two renames.
+    leftovers += dest.parent.glob(
+        f"{glob.escape(rollback.next_path(dest).name)}.*.claimed")
     for leftover in leftovers:
         if leftover != staged.with_name(staged.name + ".part"):
             leftover.unlink(missing_ok=True)
@@ -426,8 +463,123 @@ def _keep_previous(dest):
     return backup
 
 
+def _waiting_note(dest):
+    """The record of which update waits beside the .pyz `dest`."""
+    waiting = rollback.next_path(dest)
+    return waiting.with_name(waiting.name + ".json")
+
+
+def _identity(path):
+    """What tells the file at `path` from one put there later."""
+    info = os.stat(path)
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _waiting_record(dest):
+    """What the update waiting beside `dest` is, while it is still the
+    update of the file there now: {'version', 'from', 'file'}, else None."""
+    if not os.path.lexists(rollback.next_path(dest)):
+        return None
+    try:
+        record = json.loads(_waiting_note(dest).read_text(encoding="utf-8"))
+        if (isinstance(record, dict) and record.get("from") == VERSION
+                and isinstance(record.get("version"), str)
+                and record.get("file") == _identity(dest)):
+            return record
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _leave_waiting(dest, staged, rel):
+    """Leave the checked update `staged` beside the .pyz `dest`.
+
+    A launcher started from a .pyz reads each module out of the file the
+    first time it needs it, by the file's path and at the offsets it read
+    when it started. Renamed over the file at once, the update broke the
+    window that had just installed it: told "Restart now?" No, it kept
+    running, and its next page or the end of its next game read the new
+    file's bytes at the old offsets ("bad local file header", "SyntaxError:
+    invalid non-printable character U+0003"). So the file stays as it is
+    while this window runs, and install_waiting puts the update in its
+    place once no launcher runs from it.
+    """
+    note = _waiting_note(dest)
+    record = {"version": rel["version"], "from": VERSION,
+              "file": _identity(dest)}
+    try:
+        partial = note.with_name(note.name + ".tmp")
+        partial.write_text(json.dumps(record), encoding="utf-8")
+        os.replace(partial, note)
+        os.replace(staged, rollback.next_path(dest))
+    except OSError as exc:
+        staged.unlink(missing_ok=True)
+        note.unlink(missing_ok=True)
+        return ("error", f"v{rel['version']} was downloaded and checked, but "
+                         f"could not be kept beside {dest} "
+                         f"({exc.strerror or exc}) — kept v{VERSION}.")
+    return ("ok", f"Updated to v{rel['version']} — restart to use it.")
+
+
+def install_waiting(dest=None, launchers=None):
+    """Put the update waiting beside the .pyz `dest` in its place.
+
+    The last launcher to leave the file does it, at its exit, or else the
+    next one to start, before it reads anything more out of the old file
+    (bol.__main__). Returns the version put in place, or None: nothing
+    waits, a launcher still runs from the file, or what waits is not the
+    update of the file there any more -- that is then thrown away, never
+    put in place. Imports nothing once the file is replaced, and never
+    raises.
+    """
+    try:
+        dest = Path(dest) if dest is not None else _self_path()
+        waiting = rollback.next_path(dest)
+        if not os.path.lexists(waiting):
+            return None
+        record = _waiting_record(dest)
+        if record is None:
+            # The file was replaced since, or the record is unreadable: what
+            # waits was checked against another file.
+            waiting.unlink(missing_ok=True)
+            _waiting_note(dest).unlink(missing_ok=True)
+            return None
+        if (launchers or _other_launchers)(dest):
+            return None
+        # Taken by one launcher only, should two leave at once: the other
+        # would keep the new file as the previous one.
+        taken = waiting.with_name(f"{waiting.name}.{os.getpid()}.claimed")
+        try:
+            os.rename(waiting, taken)
+        except OSError:
+            return None
+        try:
+            _keep_previous(dest)
+        except OSError:
+            pass            # no predecessor kept: still a checked update
+        try:
+            os.replace(taken, dest)
+        except OSError:
+            try:
+                os.rename(taken, waiting)
+            except OSError:
+                pass
+            return None
+        rollback.arm(dest, record["from"], record["version"])
+        _waiting_note(dest).unlink(missing_ok=True)
+        return record["version"]
+    except Exception:  # noqa: BLE001 - at exit or at start: never in the way
+        return None
+
+
 def _swap_update(rel, kind, progress=None):
-    """Replace the running AppImage or .pyz with the release's."""
+    """Replace the running AppImage or .pyz with the release's.
+
+    An AppImage is replaced at once: a running one reads from its own
+    mount, which keeps the old file open. A .pyz is read from by path, and
+    its update waits beside it until no launcher runs from it
+    (_leave_waiting).
+    """
     plan = PLANS[kind]
     dest = Path(os.environ["APPIMAGE"]) if kind == "appimage" \
         else _self_path()
@@ -436,6 +588,26 @@ def _swap_update(rel, kind, progress=None):
         return ("error", f"No {plan.suffix.lstrip('.')} in release "
                          f"v{rel['version']} to update from — download it "
                          f"from {rel['url']}")
+    if not os.access(dest.parent, os.W_OK | os.X_OK):
+        # The new file is downloaded beside the old one and renamed over
+        # it. In a folder this account may not write in, the download
+        # started, then failed on "could not be saved: this account may not
+        # write in <folder>/.<name>.<version>.new.part", a hidden file the
+        # player never asked about.
+        what = "AppImage" if kind == "appimage" else "launcher"
+        return ("error", f"The update cannot replace {dest}: this account "
+                         f"may not write in {dest.parent}. Move the {what} "
+                         "to a folder of yours, your home folder say, then "
+                         f"update again; or download v{rel['version']} from "
+                         f"{rel['url']}.")
+    busy = _pyz_in_use(rel, dest) if kind == "file" else None
+    if busy:
+        return ("error", busy)
+    record = _waiting_record(dest) if kind == "file" else None
+    if record and record["version"] == rel["version"]:
+        # Downloaded, checked and run once already: it waits for this
+        # window to close.
+        return ("ok", f"Updated to v{rel['version']} — restart to use it.")
     staged = _staging(dest, rel)
     delta = _appimage_delta(dest, name) if kind == "appimage" else None
     problem = _fetch_checked(rel, url, name, staged, progress, delta)
@@ -451,6 +623,13 @@ def _swap_update(rel, kind, progress=None):
         staged.unlink(missing_ok=True)
         return ("error", f"v{rel['version']} was downloaded and checked, but "
                          f"{problem} on this system — kept v{VERSION}.")
+    # Asked again: a launcher may have started from it during the download.
+    busy = _pyz_in_use(rel, dest) if kind == "file" else None
+    if busy:
+        staged.unlink(missing_ok=True)
+        return ("error", busy)
+    if kind == "file":
+        return _leave_waiting(dest, staged, rel)
     try:
         _keep_previous(dest)
     except OSError:
@@ -507,18 +686,136 @@ def _installed_starts(version):
     return None
 
 
+def _other_launchers(script=None, proc=Path("/proc")):
+    """The other processes running this launcher, by PID.
+
+    Told by the script a Python interpreter was started with, as /proc
+    shows it: the package's /usr/bin link, the file it points to, or the
+    path a restart (execv) names. Every user's processes are looked at --
+    another account's launcher runs the same files -- though a relative
+    path is only followed where the process's folder can be read.
+    """
+    script = os.path.realpath(script or _self_path())
+    names = {os.path.basename(script), PACKAGE}
+    found = []
+    try:
+        entries = [entry for entry in os.listdir(proc) if entry.isdigit()]
+    except OSError:
+        return []
+    for entry in entries:
+        if int(entry) == os.getpid():
+            continue
+        base = Path(proc) / entry
+        try:
+            argv = (base / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if not os.path.basename(os.fsdecode(argv[0])).startswith("python"):
+            continue
+        # python3 [-X dev] <script> ...: the script is among the first few.
+        for arg in argv[1:4]:
+            path = os.fsdecode(arg)
+            if os.path.basename(path) not in names:
+                continue
+            if not os.path.isabs(path):
+                try:
+                    path = os.path.join(os.readlink(base / "cwd"), path)
+                except OSError:
+                    continue
+            if os.path.realpath(path) == script:
+                found.append(int(entry))
+                break
+    return sorted(found)
+
+
+def _running_games():
+    """The games running from any profile, as their sessions recorded
+    them: this window's own included."""
+    from . import instances
+    try:
+        return instances.list_instances(prune=False)
+    except Exception:  # noqa: BLE001 - nothing could be read: none known
+        return []
+
+
+def _busy_here():
+    """Whether this process is installing, repairing or playing Minecraft:
+    it holds its profile's lock, or the shared game files'."""
+    from . import prefix
+    try:
+        return prefix.held_here() or prefix.held_here(
+            prefix.shared_lock_path())
+    except Exception:  # noqa: BLE001 - nothing could be read: not busy
+        return False
+
+
+def _package_in_use(rel, games=None, here=None, launchers=None):
+    """Why the package cannot be installed now, or None when it can.
+
+    The package manager replaces the launcher's files where they are, and a
+    launcher that is running reads some of them only when it first needs
+    them: the window watching a game, once the game closes, or another
+    launcher at its next page or command. It would then run the new
+    version's code inside the old one, and fail in ways no release was
+    ever tried in. So nothing is installed while one runs.
+    """
+    version = rel["version"]
+    if (games or _running_games)():
+        return (f"v{version} was not installed: Minecraft is running, and "
+                "the update would replace the launcher under it. Close "
+                "Minecraft, then update again.")
+    if (here or _busy_here)():
+        return (f"v{version} was not installed: Minecraft is being "
+                "installed or repaired, and the update would replace the "
+                "launcher doing it. Let it finish, then update again.")
+    others = (launchers or _other_launchers)()
+    if others:
+        return _launchers_in_the_way(rel, others)
+    return None
+
+
+def _launchers_in_the_way(rel, others):
+    """Why the update waits for the other launchers ``others`` (PIDs)."""
+    from .prefix import _end_it_advice, _launcher_label
+    return (f"v{rel['version']} was not installed: another {PRETTY} is "
+            f"running ({_launcher_label(others)}), and the update would "
+            "replace the launcher under it. Close it, then update "
+            f"again. {_end_it_advice(others)}")
+
+
+def _pyz_in_use(rel, dest, launchers=None):
+    """Why the .pyz ``dest`` cannot be replaced now, or None when it can.
+
+    A launcher started from a .pyz reads each module out of the file the
+    first time it needs it, by the file's path and at the offsets it read
+    when it started. The new file renamed over it gave such a launcher the
+    new file's bytes at the old offsets, and its next import failed
+    ("SyntaxError: invalid non-printable character U+0003"): the window
+    watching a game when the game closed, or the next page opened. No
+    rename keeps those offsets right, so the file is not replaced while
+    another launcher runs from it.
+    """
+    others = (launchers or _other_launchers)(dest)
+    return _launchers_in_the_way(rel, others) if others else None
+
+
 def _package_update(rel, kind, progress=None):
     """Download the release's `kind` package, check it, and install it.
 
     The password prompt is the system's (pkexec), as for any package; the
     file it installs is the one whose SHA-256 the release states. apt and
     dnf install what they are given, as root: never an unchecked file.
+    Never while a game or another launcher runs (_package_in_use): asked
+    before the download, and again once it is done.
     """
     suffix = PLANS[kind].suffix
     url, name, _ = _asset(rel, suffix)
     if not url:
         return ("error", f"No {suffix} in release v{rel['version']} to update "
                          f"from — download it from {rel['url']}")
+    busy = _package_in_use(rel)
+    if busy:
+        return ("error", busy)
     package = CACHE / "updates" / name
     package.parent.mkdir(parents=True, exist_ok=True)
     problem = _fetch_checked(rel, url, name, package, progress)
@@ -528,6 +825,10 @@ def _package_update(rel, kind, progress=None):
     if argv is None:
         return ("system", f"Downloaded v{rel['version']} to {package}. "
                           f"Install it with: {_manual_command(kind, package)}")
+    busy = _package_in_use(rel)
+    if busy:
+        package.unlink(missing_ok=True)
+        return ("error", busy)
     try:
         result = subprocess.run(argv, capture_output=True, text=True,
                                 errors="replace", timeout=1800)

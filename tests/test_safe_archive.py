@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from bol import fixups, prefix
-from bol.archive import copy_picked_folder, safe_extract_tar
+from bol.archive import copy_picked_folder, leaves_folder, safe_extract_tar
 from bol.log import BolError
 from bol.util import AssetMissing
 
@@ -55,6 +55,21 @@ class SafeTarExtractionTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(
                     ValueError, "unsafe path"):
                 self._extract_members([self._file(name)])
+
+    def test_only_a_letter_from_a_to_z_is_a_drive(self):
+        """isalpha() took any letter before a ":" for a Windows drive, so
+        "é:notes.txt" was refused as a path out of the folder."""
+        for name in ("C:/Users/x/pack", "z:x", "C:\\Windows", "/x",
+                     "a/../../b"):
+            with self.subTest(name=name):
+                self.assertTrue(leaves_folder(name))
+        for name in ("é:notes.txt", "Ω:x", "ß:", "Ｃ:/x", "ж:/x", "1:x",
+                     "notes:v2.txt", ":x", ""):
+            with self.subTest(name=name):
+                self.assertFalse(leaves_folder(name))
+        self._extract_members([self._file("é:notes.txt", b"kept")])
+        self.assertEqual((self.destination / "é:notes.txt").read_bytes(),
+                         b"kept")
 
     def test_escaping_symbolic_link_is_rejected(self):
         member = tarfile.TarInfo("bundle/link")
@@ -247,6 +262,8 @@ class NetworkArchiveIntegrationTests(unittest.TestCase):
         self.assertEqual(list(umu_dir.glob(".umu-run-*")), [])
 
     def test_umu_archive_hash_mismatch_is_rejected_after_download(self):
+        """PLAY said "umu-launcher archive SHA-256 mismatch (expected <64
+        hex digits>, got <64 more>)"; the sums go to the log now."""
         cache = self.base / "cache"
         umu_dir = self.base / "umu"
         umu_dir.mkdir()
@@ -267,11 +284,19 @@ class NetworkArchiveIntegrationTests(unittest.TestCase):
                 ), \
                 mock.patch.object(
                     prefix, "download", side_effect=bad_download
-                ):
-            with self.assertRaisesRegex(
-                    ValueError, "archive SHA-256 mismatch"):
+                ), mock.patch.object(prefix, "warn") as logged:
+            with self.assertRaises(BolError) as raised:
                 prefix.ensure_umu(force=True)
 
+        self.assertEqual(
+            str(raised.exception),
+            "The umu-launcher download is not the file it should be: "
+            "something between this computer and GitHub (a Wi-Fi sign-in "
+            "page, a proxy or a filtering antivirus) changed it on the way. "
+            "It was deleted, so PLAY downloads it again; if this keeps "
+            "happening, sign in to the network in a web browser first.")
+        self.assertIn("archive SHA-256 mismatch (expected " + "0" * 64,
+                      logged.call_args.args[0])
         self.assertEqual(launcher.read_bytes(), b"known-good launcher")
         self.assertFalse(package.exists())
 

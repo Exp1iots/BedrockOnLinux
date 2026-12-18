@@ -38,6 +38,7 @@ what other people see, never whether the game runs.
 """
 # SPDX-License-Identifier: MIT
 
+import atexit
 import json
 import os
 import threading
@@ -332,6 +333,38 @@ def social_snapshot(credentials=None, timeout=TIMEOUT_SECONDS, path=None):
                           in_session=in_session)
 
 
+# Sessions taking themselves down in the background: (thread, deadline).
+# A launcher that exits first gives each what is left of its few seconds,
+# so "inactive" still reaches Xbox Live from the command line, where the
+# process ends with the game.
+_FINISHING = []
+# Reentrant: a stop signal's handler waits for them too (bol.supervision),
+# on the main thread, which it may have interrupted holding the lock.
+_FINISHING_LOCK = threading.RLock()
+
+
+def _finish_at_exit(until=None):
+    """Wait for each session still finishing until its own deadline, and
+    never past ``until`` (a time.monotonic()).
+
+    Each stays listed until its thread is done: a stop signal that
+    interrupts this wait waits for what is left of it.
+    """
+    with _FINISHING_LOCK:
+        _FINISHING[:] = [entry for entry in _FINISHING
+                         if entry[0].is_alive()]
+        finishing = list(_FINISHING)
+    for thread, deadline in finishing:
+        if until is not None:
+            deadline = min(deadline, until)
+        left = deadline - time.monotonic()
+        if left > 0:
+            thread.join(left)
+
+
+atexit.register(_finish_at_exit)
+
+
 class Session:
     """One play session, kept online on Xbox Live by a thread of its own.
 
@@ -361,7 +394,7 @@ class Session:
         self._thread.start()
         return self
 
-    def stop(self, timeout=STOP_TIMEOUT_SECONDS):
+    def stop(self, timeout=STOP_TIMEOUT_SECONDS, background=False):
         """Take the presence down and let the thread finish.
 
         Unlike a socket, an Xbox presence record is not cleared by going
@@ -369,11 +402,23 @@ class Session:
         is a daemon and the service drops the record by itself a few minutes
         later, so this waits briefly and then gives up rather than holding a
         launch teardown open on a network call.
+
+        ``background`` does not wait at all: the end of a play session
+        must not hold the launcher's window back on a slow Xbox Live, and
+        the thread writes "inactive" in its own time. A launcher that exits
+        before it is done waits for it then, for no longer than ``timeout``.
         """
         self._stopped.set()
         thread, self._thread = self._thread, None
-        if thread is not None:
-            thread.join(timeout)
+        if thread is None:
+            return
+        if background:
+            with _FINISHING_LOCK:
+                _FINISHING[:] = [entry for entry in _FINISHING
+                                 if entry[0].is_alive()]
+                _FINISHING.append((thread, time.monotonic() + timeout))
+            return
+        thread.join(timeout)
 
     # -- the thread
 

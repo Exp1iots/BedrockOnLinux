@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from bol import xodus
+from bol.log import is_fixable
 
 # The sign-in stand-ins are shell scripts that really run. A build sandbox
 # such as Guix's has no /bin/sh, so they name the shell PATH finds (#303).
@@ -1076,6 +1077,93 @@ class InstallCacheTests(unittest.TestCase):
                     message)
                 self.assertNotIn("reqwest", message)
 
+    @staticmethod
+    def _busy(host, status="Status(503, None)"):
+        """xodus-cli's panic when ``host`` answers that it cannot serve the
+        package for now, as #499 reported it."""
+        return lambda d: (101, [
+            "thread 'main' (100751) panicked at crates/xodus-cli/src/"
+            "commands/streaming.rs:132:10:",
+            "ok: Custom { kind: Other, error: reqwest::Error { kind: "
+            f'{status}, url: "http://{host}/14/a.msixvc" }} }}',
+            "note: run with `RUST_BACKTRACE=1` environment variable to "
+            "display a backtrace"])
+
+    def _busy_install(self, runs):
+        """Install from both mirrors through ``runs``: what was tried, the
+        error, the warnings and the pauses between rounds."""
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(xodus, "_pause_download") as paused, \
+                mock.patch.object(xodus, "warn") as warned:
+            dest = Path(tmp) / "1.26.70.3"
+            calls, exc = self._install(dest, runs, self._MIRRORS)
+        said = " ".join(call.args[0] for call in warned.call_args_list)
+        pauses = [call.args[0] for call in paused.call_args_list]
+        return calls, exc, said, pauses
+
+    def test_a_busy_cdn_is_asked_again_after_a_pause(self):
+        # #499: both mirrors answered 503 a few seconds apart, and that was
+        # the install's end. Microsoft's CDN is back within minutes.
+        def complete(d):
+            _install_build(d)
+            return (0, ["Complete"])
+
+        calls, exc, said, pauses = self._busy_install(
+            [self._busy("assets1.xboxlive.com"),
+             self._busy("assets2.xboxlive.com"),
+             self._busy("assets1.xboxlive.com"), complete])
+        self.assertIsNone(exc)
+        self.assertEqual(calls, self._MIRRORS * 2)
+        self.assertEqual(pauses, [xodus._BUSY_PAUSES[0]])
+        self.assertIn("Microsoft's download servers are busy right now", said)
+        self.assertIn("Trying every Microsoft mirror again in "
+                      f"{xodus._BUSY_PAUSES[0]} seconds", said)
+
+    def test_a_cdn_that_stays_busy_says_so_and_to_try_later(self):
+        rounds = 1 + len(xodus._BUSY_PAUSES)
+        calls, exc, _said, pauses = self._busy_install(
+            [self._busy("assets1.xboxlive.com"),
+             self._busy("assets2.xboxlive.com")] * rounds)
+        self.assertEqual(calls, self._MIRRORS * rounds)
+        # Longer each time, as an overloaded server needs.
+        self.assertEqual(pauses, list(xodus._BUSY_PAUSES))
+        self.assertEqual(pauses, sorted(pauses))
+        message = str(exc)
+        self.assertIn(
+            "The Minecraft download failed: Microsoft's download servers are "
+            "busy right now (assets1.xboxlive.com and assets2.xboxlive.com "
+            "answer HTTP 503 Service Unavailable)", message)
+        self.assertIn("Try again later.", message)
+        self.assertNotIn("reqwest", message)
+        # Nothing to report: the player can only wait.
+        self.assertTrue(is_fixable(exc))
+        # The dump itself is kept for whoever reads the report.
+        self.assertIn("Status(503, None)", xodus.DOWNLOAD_LOG.read_text())
+
+    def test_other_busy_answers_are_waited_out_too(self):
+        for status, said in (("Status(429, None)", "HTTP 429 Too Many"),
+                             ("Status(502, None)", "HTTP 502 Bad Gateway"),
+                             ("Status(504, None)", "HTTP 504 Gateway")):
+            with self.subTest(status=status):
+                rounds = 1 + len(xodus._BUSY_PAUSES)
+                calls, exc, _said, _pauses = self._busy_install(
+                    [self._busy("assets1.xboxlive.com", status),
+                     self._busy("assets2.xboxlive.com", status)] * rounds)
+                self.assertEqual(calls, self._MIRRORS * rounds)
+                self.assertIn(said, str(exc))
+
+    def test_a_refusal_to_serve_is_not_waited_for(self):
+        # 403 and 404 are answers about the package, not about the load:
+        # asking again in a minute gets the same one.
+        rounds = 1 + len(xodus._BUSY_PAUSES)
+        calls, exc, _said, pauses = self._busy_install(
+            [self._busy("assets1.xboxlive.com", "Status(404, None)"),
+             self._busy("assets2.xboxlive.com", "Status(404, None)")]
+            * rounds)
+        self.assertEqual(calls, self._MIRRORS)
+        self.assertEqual(pauses, [])
+        self.assertNotIn("busy", str(exc))
+
     def test_a_proxy_that_refuses_is_named_without_its_password(self):
         found = xodus.proxy.DetectedProxy(
             http="http://player:secret@127.0.0.1:3128", source="gnome")
@@ -1940,6 +2028,31 @@ class WrapEncryptedLaunchTests(unittest.TestCase):
             real = prefix + "\\DUNGEONS\\Binaries\\Win64\\Dungeons.exe"
 
             # The bootstrap comes first, and it is the one xodus passed.
+            self._run(cmd[3], bootstrap,
+                      f"{root_fd}:{bootstrap}|{game_fd}:{real}",
+                      (root_fd, game_fd), check=True)
+
+            self.assertEqual(recorder.read_text(), real)
+
+    def test_the_path_is_read_through_the_content_link(self):
+        # The launcher hands Proton the executable under DATA/content, a
+        # link to the build, while xodus-cli names the map entries after
+        # the build's real path. Compared as written, the two shared only
+        # the file name, and of two Dungeons.exe the one listed first won:
+        # the order of a Rust HashMap, a different one at every launch.
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            game.mkdir()
+            content = Path(tmp) / "content"
+            content.symlink_to(game)
+            exe = content / "Dungeons" / "Binaries" / "Win64" / "Dungeons.exe"
+            recorder, argv = self._recorder(tmp, "sys.argv[-1]")
+            cmd = self._wrap(tmp, argv[:-1] + [str(exe)])
+            root_fd, game_fd = self._memfd(), self._memfd()
+            prefix = "\\??\\Z:" + str(game).replace("/", "\\")
+            bootstrap = prefix + "\\Dungeons.exe"
+            real = prefix + "\\Dungeons\\Binaries\\Win64\\Dungeons.exe"
+
             self._run(cmd[3], bootstrap,
                       f"{root_fd}:{bootstrap}|{game_fd}:{real}",
                       (root_fd, game_fd), check=True)

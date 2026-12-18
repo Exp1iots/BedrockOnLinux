@@ -18,6 +18,7 @@ from .fixups import (
 )
 from .gameinput import install_gameinput
 from .games import (
+    UNFINISHED_DOWNLOAD_AGE,
     _auto_selection,
     _game_root,
     edition_exe,
@@ -27,6 +28,7 @@ from .games import (
     is_bedrock,
     list_versions,
     prune_legacy_game_archives,
+    prune_unfinished_downloads,
     remove_replaced_builds,
     selected_edition,
     use_game_dir,
@@ -34,7 +36,7 @@ from .games import (
     uses_xbox_live,
     version_dir,
 )
-from .log import BolError, desktop_notify, info, ok, warn
+from .log import BolError, desktop_notify, doing, info, ok, warn
 from .prefix import (
     active_prefix,
     boot_failure_message,
@@ -150,8 +152,11 @@ def setup_or_join(edition, version, progress=None, busy=None,
     if profile_problem is None and play:
         from .playguard import play_problem
         profile_problem = play_problem
-    problem = (profile_problem or profile_session_problem)(
-        f"start {name} {version or ''}".replace("  ", " ").strip())
+    # The first file this touches is the profile's lock (#502): what it
+    # was for is said with any system error it ends on.
+    with doing("checking whether this profile's game is already running"):
+        problem = (profile_problem or profile_session_problem)(
+            f"start {name} {version or ''}".replace("  ", " ").strip())
     if problem:
         raise BolError(problem)
     if busy is None:
@@ -261,17 +266,21 @@ def _do_setup(game_dir=None, mc_edition=None, mc_version=None, proton_tag=None,
         raise BolError(arch_problem)
     mkdirs()
     prune_legacy_game_archives()
+    prune_unfinished_downloads(max_age=UNFINISHED_DOWNLOAD_AGE)
     s = load_settings()
     ensure_login_deps()
     if mc_edition:
-        use_game_dir(install_game(mc_edition, mc_version, progress,
-                                  force=force))
+        with doing(f"installing {mc_edition.get('name') or 'Minecraft'}"):
+            use_game_dir(install_game(mc_edition, mc_version, progress,
+                                      force=force))
     elif game_dir and _build_root(game_dir):
         use_game_dir(game_dir)
     cur = load_settings().get("game_dir")
     if not cur or not _build_root(cur):
         edition, version = _auto_selection(s)
-        use_game_dir(install_game(edition, version, progress, force=force))
+        with doing(f"installing {(edition or {}).get('name') or 'Minecraft'}"):
+            use_game_dir(install_game(edition, version, progress,
+                                      force=force))
     gd = Path(load_settings()["game_dir"])
     if uwp.is_uwp(edition_for_dir(gd)):
         # A UWP build runs on wine-uwp, in a prefix of its own: the GDK
@@ -291,13 +300,14 @@ def _do_setup(game_dir=None, mc_edition=None, mc_version=None, proton_tag=None,
     # Minecraft…". The engine is downloaded without it and reports on
     # download_hooks() under its own name: handed it, the engine's archive
     # read as Minecraft too, as if the game's download started over (#481).
-    if load_settings().get("proton_source") == "winegdk":
-        ensure_winegdk(force)
-        if bedrock:
-            install_gdk_xbox_dlls(gd)
-    else:
-        ensure_proton(proton_tag, force)
-    ensure_umu(force)
+    with doing("preparing the Wine engine"):
+        if load_settings().get("proton_source") == "winegdk":
+            ensure_winegdk(force)
+            if bedrock:
+                install_gdk_xbox_dlls(gd)
+        else:
+            ensure_proton(proton_tag, force)
+        ensure_umu(force)
     if bedrock:
         fix_curl_ssl(gd)
     elif xbox_live:
@@ -492,12 +502,15 @@ UNLOCATED_CRASH = (
 # DXVK can use none of the computer's Vulkan devices. It says why at info
 # level, which every launch asks for: Vulkan 1.3 missing, or less push data
 # than DXVK 3.0's 256 bytes, Intel's driver before Mesa 25.0 (#444, #449,
-# #462). The game then closes before drawing anything.
+# #462), NVIDIA's before 510.47.03, the 470 series of Kepler cards (#496).
+# The game then closes before drawing anything.
 DXVK_NO_ADAPTER = (
     "DXVK found no Vulkan GPU it can use, so Minecraft closed at start: it "
     "needs Vulkan 1.3 and 256 bytes of push data, which Intel's Vulkan "
     "driver has from Mesa 25.0 on (and never for Intel's Gen7 and Gen8 "
-    "graphics). Update the GPU's Vulkan driver, or choose the Legacy "
+    "graphics), and NVIDIA's from driver 510.47.03 on (and never for Kepler "
+    "cards such as the GeForce GTX 600 and 700, whose last driver is the 470 "
+    "series). Update the GPU's Vulkan driver, or choose the Legacy "
     "compatibility renderer (renderer=opengl) in Settings. It is a last "
     "resort: it swaps the whole Direct3D stack, D3D12 included, to WineD3D, "
     "so both DXVK and vkd3d-proton are dropped: expect visual artifacts and "

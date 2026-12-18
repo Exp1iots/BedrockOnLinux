@@ -28,7 +28,7 @@ class ReadyLaunchHarness:
                                signed_out=False, notices=None,
                                editor=False, manifest=None,
                                umu_cmd_ends_on_exe=False, boot=None,
-                               prepare_engine=None):
+                               prepare_engine=None, record_stop=None):
         content = root / "content"
         logs = root / "logs"
         data = root / "data"
@@ -167,6 +167,9 @@ class ReadyLaunchHarness:
                 launch, "mark_gpu_wrapper_returned",
                 side_effect=mark or (lambda _token: True)),
             mock.patch.object(launch, "disarm_gpu_launch", side_effect=disarm),
+            mock.patch.object(
+                launch, "record_gpu_stop_request",
+                side_effect=record_stop or (lambda _token: True)),
             mock.patch.object(launch.subprocess, "Popen", side_effect=popen),
             mock.patch.object(launch.discord, "start_session",
                               side_effect=self._announce_presence),
@@ -1834,7 +1837,16 @@ class XboxPresenceLaunchTests(ReadyLaunchHarness, unittest.TestCase):
         self.assertEqual(len(self.xbl_calls), 1)
         (settings,), _kwargs = self.xbl_calls[0]
         self.assertEqual(settings["mc_version"], "1.26.40.1")
-        self.xbl.stop.assert_called_once_with()
+        # Taken down in the background: the window does not wait on Xbox.
+        self.xbl.stop.assert_called_once_with(background=True)
+
+    def test_the_last_game_events_go_out_in_the_background(self):
+        # The window came back only once they were sent, up to 5 s later on
+        # a slow Xbox Live.
+        with mock.patch.object(launch.gameevents, "stop_session") as stopped:
+            self.assertEqual(self._run(), 0)
+        stopped.assert_called_once()
+        self.assertEqual(stopped.call_args.kwargs, {"background": True})
 
     def test_a_game_that_publishes_its_own_presence_is_left_to_it(self):
         # A title token makes the game's own Rich Presence go through (#386);
@@ -2017,7 +2029,7 @@ class StopRequestLaunchTests(ReadyLaunchHarness, unittest.TestCase):
             active=False, signum=None, since=None)
         launch.supervision._session_over.set()
 
-    def _play(self, ticks, prefix_idle=True):
+    def _play(self, ticks, prefix_idle=True, preauth=False):
         calls = []
 
         def popen(*_a, **_kw):
@@ -2047,10 +2059,16 @@ class StopRequestLaunchTests(ReadyLaunchHarness, unittest.TestCase):
             calls.append("disarm")
             return True
 
+        def record_stop(token):
+            self.assertEqual(token, "owned-token")
+            calls.append("stop")
+            return True
+
         with tempfile.TemporaryDirectory() as td:
             self._exercise_ready_launch(
                 Path(td), popen, arm=arm, disarm=disarm, mark=mark,
-                prefix_idle=prefix_idle, preauth=False)
+                prefix_idle=prefix_idle, preauth=preauth,
+                record_stop=record_stop)
         return calls
 
     @staticmethod
@@ -2068,18 +2086,38 @@ class StopRequestLaunchTests(ReadyLaunchHarness, unittest.TestCase):
             self._signal(signal.SIGHUP),   # a session scope sends both
             0,
         ])
-        self.assertEqual(calls, ["arm", "popen", "mark", "disarm"])
+        # Noted once, as the request is first seen: a second signal is the
+        # same shutdown.
+        self.assertEqual(calls, ["arm", "popen", "stop", "mark", "disarm"])
         # Held for launch() to deliver once the session is over.
         self.assertEqual(launch.supervision._state["signum"], signal.SIGTERM)
         self.presence.stop.assert_called_once_with(timeout=0)
         self.assertTrue(any("asked to stop" in w for w in self._warnings()))
+
+    def test_a_stopped_session_still_hands_over_its_last_posts(self):
+        """Stopped with timeout=0, the Xbox presence and the last
+        achievements were cut off with the process at a shutdown. They go
+        out in the background, as after any session, and the process waits
+        for them on its way out (bol.supervision)."""
+        with mock.patch.object(launch.xbl_presence, "game_publishes",
+                               return_value=False), \
+                mock.patch.object(launch.gameevents, "stop_session") as ended:
+            self._play([self._signal(signal.SIGTERM), 0], preauth=True)
+        self.assertEqual(len(self.xbl_calls), 1)
+        self.xbl.stop.assert_called_once_with(background=True)
+        ended.assert_called_once()
+        self.assertEqual(ended.call_args.kwargs, {"background": True})
+        # Discord's socket says nothing to anyone else: it is not waited for.
+        self.presence.stop.assert_called_once_with(timeout=0)
 
     def test_a_game_that_outlives_the_grace_keeps_its_marker(self):
         grace = launch.supervision.STOP_GRACE_S
         calls = self._play(
             [self._signal(signal.SIGTERM, age=grace + 1)]
             + [subprocess.TimeoutExpired("umu", 1)] * 5)
-        self.assertEqual(calls, ["arm", "popen"])
+        # The marker stays, saying a stop request ended the session: the
+        # next boot reads that as a shutdown, not a freeze (#500).
+        self.assertEqual(calls, ["arm", "popen", "stop"])
         # The game is still running: scanning for an idle prefix would only
         # spend ten seconds of the shutdown saying so.
         self.launch_mocks["_prefix_stably_idle_after_wrapper"] \
@@ -2422,6 +2460,21 @@ class AutomaticLegacyTests(unittest.TestCase):
         self.assertFalse(launch._renders_through_wined3d(
             {"custom_env": "PROTON_USE_WINED3D=0"},
             {"PROTON_USE_WINED3D": "1"}))
+
+    def test_the_496_computer_starts_on_legacy(self):
+        # A GeForce GTX 760 on NVIDIA's 470.256.02: Vulkan 1.2, no adapter
+        # for DXVK, and a page fault in dxgi.dll at every PLAY.
+        from bol import gpus
+        gtx_760 = gpus.Gpu("0000:01:00.0", "10de", "1187", "nvidia", True,
+                           "NVIDIA GeForce GTX 760")
+        with mock.patch.object(launch, "dxvk_refusal", lambda settings: (
+                gpus.dxvk_refusal(settings, [gtx_760],
+                                  nvidia=lambda: "470.256.02"))):
+            why = launch._automatic_legacy({"ray_tracing": False})
+        env, warned = self._compat(why)
+        self.assertEqual(env["PROTON_USE_WINED3D"], "1")
+        self.assertIn("NVIDIA's driver 470.256.02 gives the NVIDIA GeForce "
+                      "GTX 760 no Vulkan 1.3", warned.call_args.args[0])
 
     def test_dxvk_says_why_it_refuses_a_gpu(self):
         # Its "Skipping: Device does not support 256 of push data" is the

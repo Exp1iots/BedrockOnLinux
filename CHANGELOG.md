@@ -73,6 +73,131 @@
   the same decrypted-image map the bootstrap itself uses: exactly what
   Minecraft Dungeons' own package asks for outright, naming the game under
   Dungeons/Binaries/Win64 (#420).
+- **Xbox Live signs in again from the .pyz after a system update (#507).**
+  The .pyz could get the package Xbox Live signs with (cryptography) only
+  through pip, which SteamOS and most desktops do not have, and a copy pip
+  once installed belongs to one Python: after SteamOS moved to Python 3.14,
+  every start check said "a required Python dependency is missing". The
+  launcher now downloads it itself, pinned by SHA-256 like its Qt toolkit,
+  for CPython 3.10 to 3.15 on x86-64, and the start check and the sign-in
+  do so too, not only PLAY. When it still cannot, it names the package to
+  install rather than "Run Repair".
+- **A saved sign-in Microsoft refuses asks to sign in again (#506).** It
+  was shown as "Cannot reach Xbox Live"; the account card and PLAY now say
+  what happened and offer *Sign in again*, and PLAY carries on after it.
+  The start check writes its result to the activity log, the sign-in log
+  says that an unanswered page telemetry call was harmless when the
+  sign-in finished, and problem reports name the network proxy the
+  launcher found and uses.
+- **PLAY no longer stops at "[Errno 38] Function not implemented" (#502).**
+  A folder the Flatpak reaches through the file chooser's document portal
+  cannot be locked, and PLAY's first step locks the profile. Locks for
+  such a folder are now kept in the runtime folder every sandbox of the
+  app shares, so two launchers still keep out of each other's way. A
+  system error is no longer shown bare, in the window or the terminal (a
+  traceback there): it says what was being done and what the error means.
+- **A busy Microsoft download server is waited out (#499).** When the
+  servers answer 429, 500, 502, 503 or 504, the install asks all the
+  mirrors again after 15, 45 and 90 s; if they are still busy it says so
+  and to try again later, without offering to report a problem. A 403 or
+  404 is not asked again.
+- **PLAY no longer refuses after an AMD driver soft-recovered a ring that
+  a page fault held up (#508)** ("GPU fault detected" then "ring gfx
+  timeout, but soft recovered", on Polaris cards such as the RX 580).
+- **A Minecraft session still open when the computer shut down no longer
+  blocks the next PLAY (#500).** The launcher notes when the system asks it
+  to stop while the game runs, and reads that boot's journal: when it ends
+  in a normal shutdown with no graphics-driver fault, the record is
+  cleared and PLAY says so in one line. A computer that stopped without
+  shutting down, or a driver fault, still asks for the acknowledgement,
+  and the message now says which it was.
+- **A GeForce on NVIDIA's 470 driver starts on Legacy (#496).** NVIDIA's
+  driver gives Vulkan 1.3 from 510.47.03 on, and never to the GTX 600 and
+  700 (Kepler) cards, whose last driver is the 470 series: DXVK found no
+  usable card and Minecraft closed at start. Automatic now starts it on the
+  Legacy compatibility renderer and says why.
+- **"Keep the mouse inside the window" plays on the primary monitor
+  (#503).** Wine's virtual desktop went fullscreen on the monitor at the
+  screen's top-left corner, at that monitor's size. The launcher now asks
+  the window manager for the primary monitor, and moves the desktop there
+  itself if the window manager does not.
+- **Minecraft Dungeons II starts (#501).** Its package names Unreal's
+  bootstrap, whose own start of the game read the game's encrypted bytes
+  from disk ("CreateProcess() returned c1", exit 45). PLAY now starts the
+  game behind it directly, as the bootstrap would. Minecraft Dungeons' two
+  Dungeons.exe are told apart by their path: the right one won only by
+  chance (#420).
+- **Closing the window as a play session ends keeps its last news.** The
+  Xbox presence is taken down and the last achievements are sent before
+  the launcher leaves, each for no longer than its own deadline, and so
+  they are when the computer shuts down: a stop signal waits for them,
+  10 s at most, where a session stopped that way cut them off.
+- **A .pyz update waits until no launcher runs from the file.** Renamed
+  over it at once, it broke the launchers still running from it at their
+  next page ("bad local file header"), the window that had just installed
+  it included when "Restart now?" was answered No. The checked update now
+  waits beside the .pyz, and the last launcher to close, or the next one
+  to start, puts it in place; restarting from the prompt does it at once.
+- **A mirror that answers a byte range with the whole file (200) or 416 is
+  left at once**, where the download retried it for about 40 s.
+- **Only a letter from A to Z before ":" is a drive** in a path from an
+  archive: "é:notes.txt" is a file name.
+- **The pages that stayed in English follow the chosen language.** Mods
+  and a mod's page, Add-ons & Maps, Installations, Profiles, Shortcuts,
+  the four Settings tabs, the Report a problem window, the update banners,
+  the Microsoft sign-in boxes and what PLAY says on its way: 495 texts in
+  the 27 languages. A text that counts things takes its language's plural
+  ("il y a 1 mois", not "1 months ago"), and so does Settings ▸
+  Network's list of what the launcher connects to.
+- **The keyboard reaches everything, and shows where it is.** Tab draws the
+  controller's outline around what it lands on. Add-on and mod cards open
+  with Enter or Space (none opened without a mouse), and a list of cards is
+  one Tab stop, with the arrow keys inside it. A dialog opens on its
+  default button rather than on its ✕, and Tab on the header lands on the
+  tab of the page shown.
+- **Screen readers name every control.** Switches are named after their
+  row, buttons that show only a symbol (↻, ⋯, ↗, the accent colours, the
+  account tile) have a name and a tooltip, and each dropdown is tied to
+  the label that says what it is for.
+- **Text reads at 4.5:1 in both themes.** In the light theme 46 texts were
+  below WCAG's contrast for ordinary text: grey, gold, green and red text,
+  and light accents. In the dark one the grey hints were. Each colour is
+  darkened or lightened just enough.
+- **A launcher killed half-way leaves nothing behind.** A game engine or
+  GDK-Proton half unpacked, a catalogue download, an import into the
+  game's folders, and the unfinished download of a build nobody went back
+  to (the size of a whole package) are removed later; another launcher's
+  work in progress is never touched. Two launchers changing one game's
+  mods at once no longer lose one of the two.
+- **Launcher updates say what stops them.** The launcher says before
+  downloading that its folder cannot be written, and in a sentence why a
+  download failed. A .deb or .rpm is not installed while Minecraft or
+  another launcher runs, a read-only .pyz is updated as a .pyz, `update`
+  without a terminal installs nothing unless given `--yes`, and an update
+  made from a profile's window is rolled back from any profile if it does
+  not start.
+- **The end of a play session no longer waits on Xbox Live.** The presence
+  and the last achievements go out in the background (a slow service held
+  the window for 5 s each), Discord's presence stops as soon as the game
+  closes, and something on Discord's socket that never says READY is let
+  go. `doctor --network` waits 8 s at most for the Xbox social lines.
+- **More errors are said in a sentence**: a damaged or cut-short .rtpack,
+  7-Zip or RAR archive (a locked 7-Zip archive no longer waits for a
+  password nobody can type), a umu-launcher download changed on the way, a
+  full drive while GDK-Proton unpacks, an engine folder that cannot be
+  written (it was called a network problem), an empty file where no
+  checksum would catch it, a Steam command with a line break, and a
+  profile.json that is not an object.
+- **Mods, content, the game's archives, the sign-in dependencies and Store
+  packages share one rule** for a path that leaves its folder: "C:/x"
+  leaves it, "notes:v2.txt" does not. A catalogue package's files are
+  written a piece at a time (a huge one no longer fills the memory), and
+  ".gitignore" keeps its dot.
+- **A fast download stops at once on a full disk**, where it retried for
+  40 s as if the network had failed; reads what a slow mirror has sent
+  instead of waiting for a whole chunk, so a cancel no longer waits a
+  minute; and keeps what it downloaded for the next attempt when the
+  network drops.
 - **An imported folder is copied without what its links reach.** A link
   in it to the home folder copied all of it into the game, a link to its
   own folder went round until the path was too long, and a link to
@@ -456,6 +581,13 @@
 
 ### Changed
 
+- **One MINECRAFT: BEDROCK EDITION tile for Release, Preview and UWP
+  (#495).** The list beside PLAY shows the three, each row naming its own
+  (Latest release, Stable, Latest preview, Preview, UWP), and the tile
+  comes back to the one chosen last; the side bar goes from 7 tiles to 5.
+  UWP builds are listed once installed or chosen, and all of them stay
+  under *New installation… ▸ UWP*. Each keeps its own worlds, theme and
+  pages.
 - **On ARM computers, Automatic picks the ARM engine for a new setup
   (#455).** Where the ARM engine can run (aarch64 with 4 KiB pages, as
   inside muvm), a profile with no Wine prefix yet, or one the x86-64 engine

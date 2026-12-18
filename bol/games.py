@@ -54,6 +54,82 @@ def prune_legacy_game_archives(cache=None):
     return freed
 
 
+# What a download leaves in a build's folder until it ends: the fast
+# download's part file and checkpoint, the package it unpacks, xodus-cli's
+# work cache. A download nobody went back to for this long is nobody's.
+_UNFINISHED = (xodus._DOWNLOAD_STAGE, xodus._DOWNLOAD_STAGE + ".part",
+               xodus._DOWNLOAD_STAGE + ".part.meta")
+UNFINISHED_DOWNLOAD_AGE = 7 * 24 * 3600
+
+
+def prune_unfinished_downloads(keep=None, max_age=None, now=None):
+    """Remove what unfinished downloads of builds left; the bytes freed.
+
+    A download that did not finish keeps its part file, the size of the
+    whole package, for the next attempt at that build to resume. One the
+    player never went back to stayed for good, in a folder the list of
+    builds does not show and Remove refuses as holding no build. Only one
+    build downloads at a time -- setup holds the shared files' lock -- so
+    what is in any folder but ``keep`` is an attempt that ended. With
+    ``max_age`` (seconds), one written to more recently than that stays,
+    for its build to resume. A build folder left empty goes too.
+    """
+    now = time.time() if now is None else now
+    try:
+        keep = Path(keep).resolve() if keep is not None else None
+        # Editions only: games/<version>/ is a build from before the Store,
+        # and the folders in it are the game's own.
+        editions = [path for path in GAMES.iterdir()
+                    if xodus.edition(path.name) and path.is_dir()
+                    and not path.is_symlink()]
+    except OSError:
+        return 0
+    freed = 0
+    names = []
+    for edition_dir in sorted(editions):
+        try:
+            folders = sorted(edition_dir.iterdir())
+        except OSError:
+            continue
+        for folder in folders:
+            try:
+                if (folder.name.startswith(".") or folder.is_symlink()
+                        or not folder.is_dir() or folder.resolve() == keep):
+                    continue
+                found = [folder / name for name in _UNFINISHED]
+                found += folder.glob(xodus._PACKAGE_CACHE_TMP)
+                found = [(path, path.lstat()) for path in found
+                         if path.is_file() and not path.is_symlink()]
+            except OSError:
+                continue
+            if max_age is not None and any(
+                    now - st.st_mtime < max_age for _path, st in found):
+                continue
+            gone = 0
+            for path, st in found:
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                gone += st.st_size
+            if gone:
+                freed += gone
+                names.append(_build_name(xodus.edition(edition_dir.name),
+                                         folder.name))
+            try:
+                folder.rmdir()      # Only when nothing else is left.
+            except OSError:
+                pass
+    if names:
+        which = (names[0] if len(names) == 1
+                 else ", ".join(names[:-1]) + " and " + names[-1])
+        noun = ("an unfinished download" if len(names) == 1
+                else "unfinished downloads")
+        info(f"Removed what {noun} of {which} left behind "
+             f"({_human_size(freed)}).")
+    return freed
+
+
 def list_editions(include_beta=True):
     """The Minecraft editions available for installation."""
     return [entry for entry in xodus.list_editions()
@@ -114,6 +190,69 @@ def game_executable(game_dir, edition_entry=None):
     if exe is None:
         return None
     return xodus.shipping_executable(game_dir, exe) or exe
+
+
+# Where Unreal's packaging puts the bootstrap's target, by platform: the GDK
+# build of a Store title first.
+_UNREAL_PLATFORMS = ("wingdk", "win64")
+
+
+def unreal_game(game_dir, exe):
+    """The game an Unreal bootstrap would start, when it cannot start it.
+
+    Unreal packages a game behind a small bootstrap at the package root,
+    <Target>.exe, which checks the Visual C++ runtime and then starts
+    <Project>/Binaries/<Platform>/<Target>-<Platform>-Shipping.exe with the
+    project's name for its first argument, and waits for it. Minecraft
+    Dungeons II's MicrosoftGame.config names that bootstrap. A Store package
+    keeps both executables encrypted on disk, and the engine maps only the
+    main image from the plaintext Xodus decrypts: the bootstrap's own
+    CreateProcess reads the game's ciphertext, Wine answers
+    ERROR_BAD_EXE_FORMAT, the bootstrap says "CreateProcess() returned c1"
+    and quits with 9005, which reaches Linux as 45 (#501).
+
+    Returns (executable, arguments) to start in the bootstrap's place, or
+    None: ``exe`` is not at the root of ``game_dir``, no shipping executable
+    of its name is there, or that one is plaintext, which the bootstrap
+    starts on its own.
+    """
+    if exe is None:
+        return None
+    game_dir, exe = Path(game_dir), Path(exe)
+    if exe.parent != game_dir or exe.suffix.lower() != ".exe":
+        return None
+    stem = exe.stem.lower()
+    found = []
+    try:
+        projects = sorted(p for p in game_dir.iterdir()
+                          if p.is_dir() and not p.is_symlink())
+    except OSError:
+        return None
+    for project in projects:
+        try:
+            platforms = sorted(platform for binaries in project.iterdir()
+                               if binaries.name.lower() == "binaries"
+                               and binaries.is_dir()
+                               for platform in binaries.iterdir()
+                               if platform.is_dir())
+        except OSError:
+            continue
+        for platform in platforms:
+            want = f"{stem}-{platform.name.lower()}-shipping.exe"
+            try:
+                names = sorted(platform.iterdir())
+            except OSError:
+                continue
+            found += [(platform.name.lower(), project, path) for path in names
+                      if path.name.lower() == want and path.is_file()]
+    if not found:
+        return None
+    rank = {name: index for index, name in enumerate(_UNREAL_PLATFORMS)}
+    _platform, project, target = min(
+        found, key=lambda hit: rank.get(hit[0], len(rank)))
+    if not xodus.exe_is_encrypted(target):
+        return None
+    return target, [project.name]
 
 
 def version_dir(edition_id, version):
@@ -365,6 +504,10 @@ def install_game(edition, version=None, progress=None, force=False):
     if root and not force:
         info(f"{_build_name(edition, entry['version'])} already installed")
         return root
+
+    # Before this download measures the room it needs: what another
+    # build's unfinished download left is the size of a whole package.
+    prune_unfinished_downloads(keep=dest)
 
     # A build installed before the move to the Store lives outside
     # GAMES/<edition>/<version>/ and cannot be reached by this path. It is

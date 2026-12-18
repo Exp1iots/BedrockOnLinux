@@ -46,6 +46,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import filelock
 from .config import (
     APP,
     DATA,
@@ -195,8 +196,9 @@ class _Locked:
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        self.fd = os.open(filelock.lock_path(self.path),
+                          os.O_CREAT | os.O_RDWR, 0o600)
+        filelock.flock(self.fd, fcntl.LOCK_EX, self.path)
         return self
 
     def __exit__(self, *_exc):
@@ -1155,8 +1157,19 @@ def steam_command(shortcut, argv=None):
     if in_flatpak():
         return (f"flatpak run --command={APP} {FLATPAK_APP_ID} shortcuts run "
                 f"{shortcut['id']}")
-    return shlex.join(list(argv or launcher_argv())
-                      + ["shortcuts", "run", shortcut["id"]])
+    argv = list(argv or launcher_argv())
+    broken = next((word for word in argv if "\n" in word or "\r" in word),
+                  None)
+    if broken is not None:
+        # shlex quoted it whole, line break included: right for a shell,
+        # but Steam's Target and Launch Options each hold one line, and a
+        # command pasted there was cut at the break.
+        raise BolError(
+            "The launcher is in a folder whose name has a line break in it, "
+            "and Steam's fields hold one line: move it to a folder without "
+            "one, then copy the command again. It is in: "
+            + broken.replace("\r", "\\r").replace("\n", "\\n"))
+    return shlex.join(argv + ["shortcuts", "run", shortcut["id"]])
 
 
 # ---------------------------------------------------------------- running

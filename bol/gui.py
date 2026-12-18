@@ -144,7 +144,7 @@ from .games import (
 from .gamesetup import setup_or_join
 from .gui_installations import InstallationsPage
 from .gui_profiles import ProfilesPage
-from .i18n import tr
+from .i18n import tr, trn
 from .inject import dll_settings_dir, run_injector
 from .launch import (
     direct_launch_readiness,
@@ -152,7 +152,15 @@ from .launch import (
     session_notice_title,
     single_window_session,
 )
-from .log import _LEVELS, BolError, Cancelled, desktop_notify, is_fixable, warn
+from .log import (
+    _LEVELS,
+    BolError,
+    Cancelled,
+    desktop_notify,
+    failure_message,
+    is_fixable,
+    warn,
+)
 from .mc_style import (
     McAvatarBadge,
     McChevron,
@@ -183,7 +191,7 @@ from .mc_style import (
     ui_font,
     wrap_ore_dialog,
 )
-from .navigation import ControllerNav
+from .navigation import ControllerNav, KeyboardFocusRing, TabShowsFocus
 from .neterrors import said_plainly, unreachable
 from .playguard import AlreadyRunning
 from .prefix import _mc_running, kill_wine, prefix_operation_lock, reset_prefix
@@ -206,7 +214,13 @@ from .profiles import (
     write_profile_shortcut,
 )
 from .relocation import DIRS_TO_MOVE, FILES_TO_MOVE, migrate_data, paths_overlap
-from .update import check_for_update, describe_install, self_update
+from .update import (
+    check_for_update,
+    describe_install,
+    install_waiting,
+    self_update,
+    update_kind,
+)
 from .util import (
     INJECTOR_DELAY_MAX,
     download_hooks,
@@ -998,6 +1012,15 @@ ORE_ACCENT_PRESETS = (
 )
 
 
+def _accent_name(hexv):
+    """What a preset is called, for its tip and for a screen reader: its
+    hex code was all either had to say."""
+    return {
+        "#3c8527": tr("Green"), "#e3a832": tr("Gold"), "#c2352b": tr("Red"),
+        "#4a90d9": tr("Blue"), "#8b5cf6": tr("Purple"), "#14b8a6": tr("Teal"),
+    }.get(hexv, hexv)
+
+
 def _auto_accent_pixmap(size: int) -> QPixmap:
     """The "follow game" swatch: pizza-cut wedges in the editions' accents."""
     pm = QPixmap(size, size)
@@ -1084,12 +1107,47 @@ class Theme:
         return (q.name(), q.lighter(112).name(),
                 self._mix(q, ground, 0.18 if self.dark else 0.15))
 
+    # The darkest a light theme's text sits on is the rail (#dad7d2): a
+    # colour at most this luminous reads there at 4.5:1, as WCAG asks of
+    # ordinary text, and white reads on it at better than that.
+    _LIGHT_TEXT_LUMINANCE = 0.1127
+
+    @staticmethod
+    def _luminance(colour: QColor) -> float:
+        def channel(value):
+            value /= 255.0
+            return (value / 12.92 if value <= 0.03928
+                    else ((value + 0.055) / 1.055) ** 2.4)
+        return (0.2126 * channel(colour.red())
+                + 0.7152 * channel(colour.green())
+                + 0.0722 * channel(colour.blue()))
+
+    def _legible(self, hexv: str) -> str:
+        """``hexv``, darkened just enough to be read as text in the light
+        theme; as it is in the dark one."""
+        colour = QColor(hexv)
+        if self.dark or not colour.isValid():
+            return hexv
+        for _ in range(60):
+            if self._luminance(colour) <= self._LIGHT_TEXT_LUMINANCE:
+                break
+            colour = colour.darker(104)
+        return colour.name()
+
     def _accent_triplet(self) -> tuple[str, str, str]:
-        """Return (accent, accent_hov, accent_dim) for the active edition."""
+        """Return (accent, accent_hov, accent_dim) for the active edition.
+
+        The accent is text too (badges, links, status lines) and carries
+        white text: in the light theme it is darkened as far as reading
+        either needs, and its hover a step further.
+        """
         custom = self._custom_accent_triplet()
-        if custom is not None:
-            return custom
-        return self._edition_accent_triplet()
+        accent, hover, dim = (custom if custom is not None
+                              else self._edition_accent_triplet())
+        legible = self._legible(accent)
+        if legible != accent:
+            hover = QColor(legible).darker(115).name()
+        return legible, hover, dim
 
     def _edition_accent_triplet(self) -> tuple[str, str, str]:
         """(accent, accent_hov, accent_dim) of the active edition, ignoring
@@ -1136,7 +1194,7 @@ class Theme:
     @property
     def sub(self):       return self._pick("#525252", "#b0b0b0")
     @property
-    def muted(self):     return self._pick("#737373", "#7d7d7d")
+    def muted(self):     return self._pick("#5e5e5e", "#969696")
     @property
     def card(self):      return self._pick("#f5f5f5", "#242424")
     @property
@@ -1162,19 +1220,19 @@ class Theme:
     @property
     def bar_box(self):   return self._pick("#ebebeb", "#202020")
     @property
-    def red(self):       return "#d64237"
+    def red(self):       return self._pick("#b3261e", "#d64237")
     @property
-    def red_hov(self):   return "#be342a"
+    def red_hov(self):   return self._pick("#961d17", "#be342a")
     @property
-    def green(self):     return self._pick("#367d22", "#3c8527")
+    def green(self):     return self._pick("#2d6a1b", "#3c8527")
     @property
-    def green_hov(self): return self._pick("#2e6b1d", "#4ca032")
+    def green_hov(self): return self._pick("#24571a", "#4ca032")
     @property
     def green_dim(self): return self._pick("#dfeedb", "#1e301a")
     @property
-    def gold(self):      return self._pick("#c28419", "#e3a832")
+    def gold(self):      return self._pick("#7f5409", "#e3a832")
     @property
-    def gold_hov(self):  return self._pick("#a87114", "#f2ba49")
+    def gold_hov(self):  return self._pick("#694507", "#f2ba49")
     @property
     def gold_dim(self):  return self._pick("#f7ead0", "#332816")
     @property
@@ -1185,6 +1243,33 @@ class Theme:
     def accent_hov(self): return self._accent_triplet()[1]
     @property
     def accent_dim(self): return self._accent_triplet()[2]
+
+    # The dark theme's lightest surface text sits on is the rail (#312e2d):
+    # a colour at least this luminous reads there at 4.5:1.
+    _DARK_TEXT_LUMINANCE = 0.31
+
+    def _ink(self, hexv: str) -> str:
+        """``hexv`` as text: in the dark theme, lightened just enough to be
+        read on the dark surfaces, its tinted badges included. The fills
+        (buttons, which carry white text) keep ``hexv``."""
+        colour = QColor(hexv)
+        if not self.dark or not colour.isValid():
+            return hexv
+        white = QColor("#ffffff")
+        for _ in range(60):
+            if self._luminance(colour) >= self._DARK_TEXT_LUMINANCE:
+                break
+            colour = QColor(round(colour.red() * 0.94 + white.red() * 0.06),
+                            round(colour.green() * 0.94 + white.green() * 0.06),
+                            round(colour.blue() * 0.94 + white.blue() * 0.06))
+        return colour.name()
+
+    @property
+    def accent_ink(self): return self._ink(self.accent)
+    @property
+    def green_ink(self):  return self._ink(self.green)
+    @property
+    def red_ink(self):    return self._ink(self.red)
     @property
     def console_bg(self): return self._pick("#f3f2ee", "#0e0e0d")
     @property
@@ -1304,7 +1389,7 @@ class Theme:
         QLabel#SectionTitle {{
             color: {self.sub}; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;
         }}
-        QLabel#Warn {{ color: {self.red}; padding: 0px 4px 4px 4px; }}
+        QLabel#Warn {{ color: {self.red_ink}; padding: 0px 4px 4px 4px; }}
         QLabel#Badge {{
             color: {self.sub};
             background: {self.card2};
@@ -1315,14 +1400,14 @@ class Theme:
             font-weight: 700;
         }}
         QLabel#Badge[tone="accent"] {{
-            color: {self.accent}; background: {self.accent_dim}; border-color: {self.accent};
+            color: {self.accent_ink}; background: {self.accent_dim}; border-color: {self.accent};
         }}
         QLabel#Badge[tone="live"] {{
-            color: {self.green}; background: {self.green_dim}; border-color: {self.green};
+            color: {self.green_ink}; background: {self.green_dim}; border-color: {self.green};
         }}
         QPushButton#MoreBtn {{ padding: 6px 9px; }}
         QPushButton#DangerGhost {{
-            background: {self.card2}; border: 1px solid {self.border}; color: {self.red}; font-weight: 600;
+            background: {self.card2}; border: 1px solid {self.border}; color: {self.red_ink}; font-weight: 600;
         }}
         QPushButton#DangerGhost:hover {{ background: {self.red}; border-color: {self.red}; color: white; }}
         QPushButton#DangerGhost:disabled {{ color: {self.muted}; background: {self.card2}; }}
@@ -1396,7 +1481,7 @@ class Theme:
         QPushButton#FoldBtn:disabled {{ color: {self.card3}; }}
         QPushButton#DangerSmall {{
             background: {self.card2}; border: 1px solid {self.border};
-            color: {self.red}; font-size: 11px; padding: 4px 8px; border-radius: 0px;
+            color: {self.red_ink}; font-size: 11px; padding: 4px 8px; border-radius: 0px;
         }}
         QPushButton#DangerSmall:hover {{ background: {self.red}; border-color: {self.red}; color: white; }}
         QPushButton#IconBtn {{
@@ -1420,7 +1505,7 @@ class Theme:
         QPushButton#ToolRowDanger {{
             background: {self.card2};
             border: 1px solid {self.border};
-            color: {self.red};
+            color: {self.red_ink};
             border-radius: 0px;
             padding: 10px 14px;
             text-align: left;
@@ -1460,6 +1545,7 @@ class Theme:
             border-radius: 0px;
             padding: 6px 10px;
             selection-background-color: {self.accent};
+            placeholder-text-color: {self.sub};
         }}
         QLineEdit:focus {{ border: 1px solid {self.accent}; }}
         QComboBox, QSpinBox {{
@@ -1517,7 +1603,7 @@ class Theme:
         QComboBox QAbstractItemView::item:selected,
         QComboBox QAbstractItemView::item:hover {{
             background: {self.accent_dim};
-            color: {self.accent};
+            color: {self.accent_ink};
         }}
         QListWidget {{
             background: {self.card};
@@ -1547,11 +1633,11 @@ class Theme:
             padding: 0px;
             outline: none;
             selection-background-color: {self.accent_dim};
-            selection-color: {self.accent};
+            selection-color: {self.accent_ink};
         }}
         QMenu::item {{ padding: 7px 16px; background: transparent; }}
         QMenu::separator {{ height: 1px; background: {self.border}; margin: 0px; }}
-        QMenu::item:selected {{ background: {self.accent_dim}; color: {self.accent}; }}
+        QMenu::item:selected {{ background: {self.accent_dim}; color: {self.accent_ink}; }}
         QMenu::item:disabled {{ color: {self.muted}; }}
         QToolTip {{
             background: {self._pick("#f4f4f4", "#1f1f1f")};
@@ -1701,6 +1787,11 @@ class Worker(QThread):
     # RuntimeWarning. See MainWindow.set_progress for what that cost (#216).
     progress = Signal("qint64", "qint64")
 
+    # What the work is, for a system error that ends it to say "Could not
+    # finish <doing>: …" (#502); a caller may set it on the worker. Left
+    # None, the error is still said as a sentence, without it.
+    doing = None
+
     def __init__(self, fn: Callable, *args, **kwargs):
         super().__init__()
         self._fn = fn
@@ -1733,7 +1824,8 @@ class Worker(QThread):
                 kwargs["progress"] = self._emit_progress
             self.done.emit(self._fn(*self._args, **kwargs))
         except Exception as exc:  # noqa: BLE001 - surfaced to the UI
-            self.failed.emit(str(exc) or type(exc).__name__)
+            # A system error is said as what was being done (#502).
+            self.failed.emit(failure_message(exc, self.doing))
 
     def _emit_progress(self, got, total):
         self.progress.emit(got, total)
@@ -1860,7 +1952,7 @@ class ChoiceCard(QFrame):
         super().keyPressEvent(event)
 
 
-class NetworkChoiceDialog(QDialog):
+class NetworkChoiceDialog(TabShowsFocus, QDialog):
     """First run: what the launcher contacts and how updates are checked.
 
     Nothing is fetched while it is open. ``chosen`` carries the mode the
@@ -2462,6 +2554,27 @@ class SettingSpinBox(QSpinBox):
             event.ignore()
 
 
+def _describe_install():
+    """bol.update.describe_install() in the player's language, for the
+    Network tab; the `network` command keeps its English."""
+    words = {
+        "appimage": tr("AppImage — replaces itself, keeps the previous one"),
+        "file": tr("Portable .pyz — replaces itself, keeps the previous "
+                   "one"),
+        "deb": tr(".deb — installed through apt, with your password"),
+        "rpm": tr(".rpm — installed through your package manager, with "
+                  "your password"),
+        "flatpak": tr("Flatpak — updated with flatpak"),
+        "nix": tr("Nix — updated through your flake or channel"),
+        "git": tr("git checkout — updated with git pull"),
+        "system": tr("distribution package — updated by your package "
+                     "manager"),
+    }.get(update_kind())
+    if words is None:
+        return describe_install()
+    return f"{words} ({PRETTY} {VERSION})"
+
+
 def pick_paths(parent, title, name_filter, on_chosen, multiple=True,
                folder=False, start=""):
     """Ask for files (or a folder) without blocking the launcher.
@@ -2543,6 +2656,8 @@ def card_section(parent_layout, title, desc=None) -> QVBoxLayout:
     body.setSpacing(8)
     v.addLayout(body)
     parent_layout.addWidget(card)
+    # For a control the card's title names: ``body.title.setBuddy(...)``.
+    body.title = head
     return body
 
 
@@ -2753,11 +2868,17 @@ class SwitchRow(QWidget):
         self.switch = ToggleSwitch(theme or Theme())
         self.switch.setChecked(checked)
         self.switch.toggled.connect(self.toggled)
+        # The switch is what takes the focus, and it has no text of its
+        # own: a screen reader said "toggle button" and nothing of what it
+        # turns on. It is named after its row, which says just that.
+        self.switch.setAccessibleName(text)
+        label.setBuddy(self.switch)
         lay.addWidget(self.switch)
         if tip:
             self.setToolTip(tip)
             label.setToolTip(tip)
             self.switch.setToolTip(tip)
+            self.switch.setAccessibleDescription(tip)
 
     def set_nav_focused(self, focused: bool):
         self.switch.set_nav_focused(focused)
@@ -2940,6 +3061,7 @@ class _VersionRowDelegate(QStyledItemDelegate):
     ROLE_TITLE = Qt.UserRole + 2    # str: "Latest release" / "Bedrock 26.65"
     ROLE_SUBTITLE = Qt.UserRole + 3 # str: "26.65"
     ROLE_PREVIEW = Qt.UserRole + 4  # bool: preview edition
+    ROLE_EDITION = Qt.UserRole + 5  # str: edition id, for its own icon
 
     ROW_H = 54
 
@@ -2964,15 +3086,16 @@ class _VersionRowDelegate(QStyledItemDelegate):
         painter.fillRect(rect, bg)
 
         is_preview = bool(index.data(self.ROLE_PREVIEW))
-        pm = make_block_pixmap(28, preview=is_preview)
+        edition_id = index.data(self.ROLE_EDITION)
+        pm = (make_edition_fallback_pixmap(edition_id, 28) if edition_id
+              else make_block_pixmap(28, preview=is_preview))
         ix = rect.left() + 14
         iy = rect.top() + (rect.height() - 28) // 2
         painter.drawPixmap(ix, iy, pm)
 
         tx = ix + 40
         installed = bool(index.data(self.ROLE))
-        right_pad = 12 if installed else 92
-        tw = max(40, rect.right() - tx - right_pad)
+        tw = max(40, rect.right() - tx - 12)
 
         title = str(index.data(self.ROLE_TITLE) or index.data(Qt.DisplayRole) or "")
         subtitle = str(index.data(self.ROLE_SUBTITLE) or "")
@@ -2994,12 +3117,14 @@ class _VersionRowDelegate(QStyledItemDelegate):
                          Qt.AlignLeft | Qt.AlignVCenter, subtitle)
 
         if not installed:
+            # On the line of the number, which is short, and not beside the
+            # title: there it took 92 px from "Latest preview".
             f_tag = painter.font()
             f_tag.setBold(False)
             f_tag.setPointSizeF(8.0)
             painter.setFont(f_tag)
             painter.setPen(QColor(getattr(theme, "muted", "#888888")))
-            painter.drawText(rect.adjusted(0, 0, -12, 0),
+            painter.drawText(QRect(tx, rect.top() + 28, tw, 18),
                              Qt.AlignRight | Qt.AlignVCenter, tr("Not installed"))
 
         painter.restore()
@@ -3126,16 +3251,28 @@ class VersionPicker(Popup):
         self.close()
         self.new_install_requested.emit()
 
-    def set_labels(self, labels, current, installed=(), latest_label=None):
-        """Populate installed builds in official Minecraft Launcher 2-line format."""
+    def set_labels(self, labels, current, installed=(), latest_label=None,
+                   latest_labels=None):
+        """Populate installed builds in official Minecraft Launcher 2-line format.
+
+        ``latest_labels`` are the newest build of each channel the list
+        holds (#495), ``latest_label`` the one newest of a list of one.
+        """
         installed = set(installed)
+        latest = (set(latest_labels) if latest_labels is not None
+                  else {latest_label} if latest_label is not None else None)
         self.list.clear()
         for idx, lab in enumerate(labels):
             it = QListWidgetItem(lab)
             is_preview = "BETA" in lab or "Preview" in lab
+            # A UWP build is never "the latest": its channel ended with
+            # 1.21.51, and its row names it so beside the Bedrock ones.
+            is_uwp = lab.endswith("  ·  UWP")
             ver_num = lab.split("  ")[0].strip()
-            is_latest = (lab == latest_label) if latest_label is not None else (idx == 0)
-            if is_latest:
+            is_latest = (lab in latest) if latest is not None else (idx == 0)
+            if is_uwp:
+                title = f"{tr('UWP')} {ver_num}"
+            elif is_latest:
                 title = tr("Latest preview") if is_preview else tr("Latest release")
             else:
                 title = f"{tr('Preview')} {ver_num}" if is_preview else f"{tr('Stable')} {ver_num}"
@@ -3143,6 +3280,8 @@ class VersionPicker(Popup):
             it.setData(_VersionRowDelegate.ROLE_TITLE, title)
             it.setData(_VersionRowDelegate.ROLE_SUBTITLE, ver_num)
             it.setData(_VersionRowDelegate.ROLE_PREVIEW, is_preview)
+            if is_uwp:
+                it.setData(_VersionRowDelegate.ROLE_EDITION, "uwp")
             self.list.addItem(it)
             if lab == current:
                 self.list.setCurrentItem(it)
@@ -3302,7 +3441,7 @@ class ProfileMenu(Popup):
             h.addWidget(b, 1)
 
             wb = QPushButton("↗")
-            wb.setAccessibleName(f"Open {name} in a new window")
+            wb.setAccessibleName(tr("Open {name} in a new window", name=name))
             wb.setCursor(Qt.PointingHandCursor)
             wb.setFixedSize(34, self.ROW_H)
             wb.setStyleSheet(
@@ -3360,31 +3499,47 @@ class ProfileMenu(Popup):
 # Accounts menu
 # ======================================================================
 
-STORE_LINK_EXPLAINER = (
-    "The Microsoft Store hands the game to the account that owns it, over a "
-    "device-bound session the in-game sign-in cannot stand in for. So the "
-    "launcher asks twice, once for each job. Use the same Microsoft account "
-    "for both."
-)
+def store_link_explainer():
+    return tr(
+        "The Microsoft Store hands the game to the account that owns it, "
+        "over a device-bound session the in-game sign-in cannot stand in "
+        "for. So the launcher asks twice, once for each job. Use the same "
+        "Microsoft account for both.")
 
-OFFLINE_PLAY_EXPLAINER = (
-    "Minecraft will start, but in offline mode: no Realms, no servers, no "
-    "friends, no Marketplace, and none of the skin packs your account owns, "
-    "free ones included. Signing in for online play is a separate step from "
-    "the sign-in that downloaded the game — the launcher never does it on "
-    "its own, because playing offline is a legitimate thing to want."
-)
+
+def offline_play_explainer():
+    return tr(
+        "Minecraft will start, but in offline mode: no Realms, no servers, "
+        "no friends, no Marketplace, and none of the skin packs your account "
+        "owns, free ones included. Signing in for online play is a separate "
+        "step from the sign-in that downloaded the game — the launcher never "
+        "does it on its own, because playing offline is a legitimate thing "
+        "to want.")
+
 
 # The same warning for a player this version signed out (#386): they were
 # signed in the day before, so the warning has to say why they no longer
 # are, or the skin packs gone from the Dressing Room read as lost (#396).
-UPDATE_SIGNED_OUT_EXPLAINER = (
-    "Xbox Live now signs in another way, so the Microsoft account an earlier "
-    "version of the launcher linked has to sign in once more. Nothing it "
-    "owns is lost: until it signs in, Minecraft starts in offline mode, "
-    "with no Realms, no servers, no friends, no Marketplace, and none of the "
-    "skin packs your account owns, free ones included."
-)
+def update_signed_out_explainer():
+    return tr(
+        "Xbox Live now signs in another way, so the Microsoft account an "
+        "earlier version of the launcher linked has to sign in once more. "
+        "Nothing it owns is lost: until it signs in, Minecraft starts in "
+        "offline mode, with no Realms, no servers, no friends, no "
+        "Marketplace, and none of the skin packs your account owns, free "
+        "ones included.")
+
+
+# PLAY with a saved sign-in Microsoft refused (#506): Minecraft would start
+# offline without a word, and the next window the player saw was the game's
+# own sign-in error.
+def refused_sign_in_explainer():
+    return tr(
+        "Microsoft no longer accepts the Xbox Live sign-in saved on this "
+        "computer: it has expired or was signed out elsewhere. Sign in once "
+        "more to play online; nothing your account owns is lost. Offline, "
+        "Minecraft starts without Realms, servers or friends.")
+
 
 # Set once the update's sign-out has been told: that warning shows even to a
 # player who turned the offline one off, but only the one time.
@@ -3657,7 +3812,11 @@ class LaunchWorker(QThread):
             self.already_running.emit(str(exc))
         except Exception as exc:
             self.come_back.emit()
-            message = str(exc) or type(exc).__name__
+            # "[Errno 38] Function not implemented" was all a failed PLAY
+            # said in #502: a system error names what was being done.
+            message = failure_message(
+                exc, "preparing Minecraft" if self._setting_up
+                else "starting Minecraft")
             from .xodus import DOWNLOAD_CANCELLED_MESSAGE, NotOwned, NotSignedIn
             if self._stop and self._setting_up:
                 # KILL came first: whatever the setup tripped over on its way
@@ -3685,6 +3844,32 @@ _VERSION_LIST_ERRORS = {}
 # to an edition find its own choice again.
 _EDITION_VERSIONS_KEY = "edition_versions"
 
+# Minecraft for Windows' channels, behind the one BEDROCK EDITION tile in the
+# rail (#495), as the official launcher lists Preview in the version list
+# beside PLAY and Blockintosh lists Windows 10 Edition's builds there too.
+# Each build in that list still names its channel, and each channel keeps
+# its own data, theme and pages.
+_BEDROCK_CHANNELS = ("release", "preview", "uwp")
+# Settings key: the channel of the Minecraft build chosen last, which the
+# BEDROCK EDITION tile goes back to.
+_BEDROCK_CHANNEL_KEY = "bedrock_channel"
+
+
+def _rail_edition_id(edition_id):
+    """The rail tile an edition is under: BEDROCK EDITION's for a channel of
+    Minecraft for Windows, its own for another game."""
+    eid = str(edition_id or "release").lower()
+    return "release" if eid in _BEDROCK_CHANNELS else eid
+
+
+def _newest_by_edition(labels, versions):
+    """The newest build of each edition, by edition id: the first listed,
+    as each edition's catalogue comes newest first."""
+    newest = {}
+    for label, version in zip(labels, versions):
+        newest.setdefault(_version_edition_id(version), label)
+    return newest
+
 
 def _version_edition_id(v):
     """The edition id of one picker entry, whatever shape it was given in."""
@@ -3704,7 +3889,7 @@ def _version_label(v):
     return version_label(edition, v["tag"], v["beta"], v.get("build"))
 
 
-def _play_bar_choices(edition_labels, installed):
+def _play_bar_choices(edition_labels, installed, offered=None):
     """The builds the PLAY bar's version list offers for one edition.
 
     Every build on disk, plus the edition's newest whether it is on disk or
@@ -3714,15 +3899,19 @@ def _play_bar_choices(edition_labels, installed):
     had not turned on "Keep Minecraft up to date": one still on 1.26.65 saw
     nothing newer anywhere near PLAY, while a Realm already on 1.26.70
     refused that build with "Terracotta" (#474).
+
+    ``offered`` replaces the newest where one list holds several channels
+    (#495): Minecraft's newest release and newest preview, and the build
+    chosen now, whether on disk or not.
     """
     if not edition_labels:
         return []
-    newest = edition_labels[0]
+    offered = {edition_labels[0]} if offered is None else set(offered)
     return [label for label in edition_labels
-            if label == newest or label in installed]
+            if label in offered or label in installed]
 
 
-class MainWindow(QMainWindow):
+class MainWindow(TabShowsFocus, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True)
@@ -3888,6 +4077,10 @@ class MainWindow(QMainWindow):
 
         if self.settings.get("show_changelog_on_startup", False):
             QTimer.singleShot(0, self.toggle_changelog)
+
+        # Tab's outline: the controller's, drawn for the keyboard.
+        self.keyboard_ring = KeyboardFocusRing(
+            self, accent=self.theme.accent, controller=lambda: self.nav)
 
         # BOL_CONTROLLER=0 turns navigation off for one session without
         # touching the saved setting.
@@ -4189,6 +4382,8 @@ class MainWindow(QMainWindow):
             self._paint_edition_field(cur_eid)
         if getattr(self, "nav", None) is not None:
             self.nav.set_accent(self.theme.accent)
+        if getattr(self, "keyboard_ring", None) is not None:
+            self.keyboard_ring.set_accent(self.theme.accent)
         if getattr(self, "_accent_swatches", None) is not None:
             # The "follow game" swatch wears the edition's own accent.
             self._refresh_accent_row()
@@ -4262,14 +4457,14 @@ class MainWindow(QMainWindow):
         col.addWidget(self.acct_card)
 
         # Official Minecraft Launcher-style left-rail game list (all 3.0.0 editions)
+        # Preview and UWP are channels of BEDROCK EDITION's, picked in the
+        # version list beside PLAY (#495): no tile of their own.
         _RAIL_LABELS = {
             "release": tr("BEDROCK EDITION"),
-            "preview": tr("PREVIEW"),
             "dungeons": tr("DUNGEONS"),
             "dungeons2": tr("DUNGEONS II"),
             "legends": tr("LEGENDS"),
             "education": tr("EDUCATION"),
-            "uwp": tr("BEDROCK UWP"),
         }
         self._rail_edition_group = QButtonGroup(self)
         self._rail_edition_group.setExclusive(True)
@@ -4283,6 +4478,8 @@ class MainWindow(QMainWindow):
         editions_col.setContentsMargins(0, 0, 0, 0)
         editions_col.setSpacing(0)
         for eid, entry in self._edition_entries.items():
+            if _rail_edition_id(eid) != eid:
+                continue
             label = _RAIL_LABELS.get(
                 eid, str(entry.get("short") or entry.get("name") or eid).upper()
             )
@@ -4348,12 +4545,24 @@ class MainWindow(QMainWindow):
     def _on_edition_rail_clicked(self, edition_id: str):
         if self.stack.currentWidget() is not self.hero_page:
             self.go_home()
+        if edition_id == "release":
+            # BEDROCK EDITION's tile: the channel chosen last (#495).
+            edition_id = self._bedrock_channel()
         self.select_edition(edition_id)
+
+    def _bedrock_channel(self):
+        """The channel of Minecraft for Windows chosen last: Release,
+        Preview or UWP, which BEDROCK EDITION's tile goes back to."""
+        channel = str(self.settings.get(_BEDROCK_CHANNEL_KEY) or "").lower()
+        if channel in _BEDROCK_CHANNELS and channel in self.edition_buttons:
+            return channel
+        return "release"
 
     def _sync_edition_rail(self, edition_id: str):
         btns = getattr(self, "rail_edition_buttons", None)
         if not btns:
             return
+        edition_id = _rail_edition_id(edition_id)
         if self._page_key() in self._STANDALONE_PAGES or edition_id not in btns:
             self._rail_edition_group.setExclusive(False)
             for b in btns.values():
@@ -4429,10 +4638,23 @@ class MainWindow(QMainWindow):
         tabs = QHBoxLayout()
         tabs.setContentsMargins(0, 0, 0, 0)
         tabs.setSpacing(12)
-        # One Tab stop, the tab last focused, and the arrow keys from tab to
-        # tab, as in a tab bar.
+        # One Tab stop, the tab of the page shown, and the arrow keys from
+        # tab to tab, as in a tab bar.
         self.header_tab_group = QButtonGroup(self)
         self.header_tab_group.setExclusive(True)
+
+        def tab_stop_on_page(button, checked):
+            # Qt keeps the Tab stop on the tab last focused: a page opened
+            # from the rail or by the game's card left it on another tab, so
+            # Tab landed on "Play" while Add-ons & Maps was shown.
+            if not checked:
+                return
+            for other in self.header_tab_group.buttons():
+                policy = other.focusPolicy()
+                other.setFocusPolicy(policy | Qt.TabFocus if other is button
+                                     else policy & ~Qt.TabFocus)
+
+        self.header_tab_group.buttonToggled.connect(tab_stop_on_page)
 
         def add_tab(key, label, slot, _tip=""):
             tb = McHeaderTab(label, self.theme)
@@ -5493,8 +5715,9 @@ class MainWindow(QMainWindow):
 
     def _copy_log(self):
         QApplication.clipboard().setText(self.log_view.toPlainText())
-        self.copy_log_btn.setText("Copied ✓")
-        QTimer.singleShot(1200, lambda: _alive(self.copy_log_btn) and self.copy_log_btn.setText("Copy"))
+        self.copy_log_btn.setText(tr("Copied") + " ✓")
+        QTimer.singleShot(1200, lambda: _alive(self.copy_log_btn)
+                          and self.copy_log_btn.setText(tr("Copy")))
 
     def toggle_details(self):
         self.ui_state["details"] = not self.ui_state["details"]
@@ -5739,9 +5962,10 @@ class MainWindow(QMainWindow):
         return marked
 
     def open_picker(self):
-        all_labels = [l for l, v in zip(self.ui_state.get("labels") or [],
+        listed = [(l, v) for l, v in zip(self.ui_state.get("labels") or [],
                                          self.ui_state.get("versions") or [])
-                      if self._edition_matches(v)]
+                  if self._listed_beside_play(v)]
+        all_labels = [l for l, _v in listed]
         if not all_labels:
             if self._checked_edition_id() in _VERSION_LIST_ERRORS:
                 # This game's list could not be read (offline at start,
@@ -5753,9 +5977,10 @@ class MainWindow(QMainWindow):
         installed = self._installed_labels()
         # The builds on disk and the newest one (#474); older builds that
         # are not installed are installed from the Installations page.
-        shown = _play_bar_choices(all_labels, installed)
+        newest, offered = self._play_bar_offer(listed)
+        shown = _play_bar_choices(all_labels, installed, offered)
         self.version_popup.set_labels(
-            shown, self.ver_label.text(), installed, latest_label=all_labels[0]
+            shown, self.ver_label.text(), installed, latest_labels=newest
         )
         self.version_popup.setFixedWidth(self.ver_field.width())
         self.ver_field.set_open_state(True)
@@ -5808,6 +6033,30 @@ class MainWindow(QMainWindow):
 
     def _edition_matches(self, v, wanted=None):
         return _version_edition_id(v) == (wanted or self._checked_edition_id())
+
+    def _listed_beside_play(self, v):
+        """Whether the version list beside PLAY holds this build: one of the
+        game on screen, any of Minecraft for Windows' channels (#495)."""
+        return (_rail_edition_id(_version_edition_id(v))
+                == _rail_edition_id(self._checked_edition_id()))
+
+    def _play_bar_offer(self, listed):
+        """(newest of each channel, builds offered whether on disk or not)
+        for the (label, version) pairs listed beside PLAY.
+
+        A channel's newest is offered, as the official launcher's "Latest
+        release" and "Latest preview" are (#474), and so is the build
+        chosen now. UWP's newest is not: that channel ended with 1.21.51,
+        and the New installation list has every build of it.
+        """
+        newest = _newest_by_edition([l for l, _v in listed],
+                                    [v for _l, v in listed])
+        offered = {label for edition_id, label in newest.items()
+                   if edition_id != "uwp"}
+        current = self.ver_label.text()
+        if any(label == current for label, _v in listed):
+            offered.add(current)
+        return list(newest.values()), offered
 
     def select_edition(self, edition_id):
         eid = str(edition_id or "release").lower()
@@ -5909,6 +6158,10 @@ class MainWindow(QMainWindow):
             changed = True
         if picked and self.settings.get("ui_edition") != edition_id:
             self.settings["ui_edition"] = edition_id
+            changed = True
+        if picked and edition_id in _BEDROCK_CHANNELS and \
+                self.settings.get(_BEDROCK_CHANNEL_KEY) != edition_id:
+            self.settings[_BEDROCK_CHANNEL_KEY] = edition_id
             changed = True
         if picked:
             picks = self.settings.get(_EDITION_VERSIONS_KEY)
@@ -6155,13 +6408,14 @@ class MainWindow(QMainWindow):
         if _alive(self.version_popup) and self.version_popup.isVisible():
             current = self.version_popup.list.currentItem()
             current_label = current.text() if current else self.ver_label.text()
-            open_labels = [l for l, v in zip(labels, versions)
-                           if self._edition_matches(v)]
+            listed = [(l, v) for l, v in zip(labels, versions)
+                      if self._listed_beside_play(v)]
             installed = self._installed_labels()
-            shown = _play_bar_choices(open_labels, installed)
+            newest, offered = self._play_bar_offer(listed)
+            shown = _play_bar_choices([l for l, _v in listed], installed,
+                                      offered)
             self.version_popup.set_labels(
-                shown, current_label, installed,
-                latest_label=open_labels[0] if open_labels else None,
+                shown, current_label, installed, latest_labels=newest,
             )
         cur_eid = self._checked_edition_id()
         cur_picked = self.selected_version()
@@ -6292,12 +6546,13 @@ class MainWindow(QMainWindow):
     def _prompt_create_profile(self):
         self.profile_popup.close()
         if self.ui_state.get("busy") and not self.ui_state.get("launch_active"):
-            self.warn_box("Operation in progress",
-                "Wait for the current preparation task to finish before "
-                "creating a profile.")
+            self.warn_box(tr("Operation in progress"),
+                tr("Wait for the current preparation task to finish before "
+                   "creating a profile."))
             return
-        name, ok = OreInputDialog.getText(self, "Create account profile",
-            "Profile name (each profile has its own Xbox login, prefix and worlds):",
+        name, ok = OreInputDialog.getText(self, tr("New profile"),
+            tr("Profile name (each profile has its own Xbox sign-in, worlds "
+               "and settings):"),
             validate=self._profile_name_refusal)
         if not ok or not name.strip():
             return
@@ -6310,15 +6565,16 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             if self.ui_state.get("launch_active"):
-                if self.question_box("Profile Created",
-                        f"Profile '{name}' was created successfully.\n\n"
-                        "Minecraft is currently running, so this window can't "
-                        "switch now. Open the new profile in a new window?"):
+                if self.question_box(tr("Profile created"),
+                        tr("Profile “{name}” was created.\n\nMinecraft is "
+                           "running, so this window cannot switch to it now. "
+                           "Open the new profile in a new window?",
+                           name=name)):
                     open_profile_window(profile_dir)
             else:
                 self._switch_profile_target(profile_dir)
         except Exception as exc:
-            self.error_box("Account profile", str(exc))
+            self.error_box(tr("New profile"), str(exc))
 
     @staticmethod
     def _profile_name_refusal(text, renaming=None):
@@ -6491,6 +6747,9 @@ class MainWindow(QMainWindow):
             gt or (tr("Signing in…") if signing_in else tr("Sign in")))
         if getattr(self, "acct_sub_label", None) is not None:
             self.acct_sub_label.setText(sub_text)
+        # A frame drawing its labels: it had no name to be read by.
+        self.acct_card.setAccessibleName(self.acct_text.text())
+        self.acct_card.setAccessibleDescription(sub_text)
 
         menu = getattr(self, "accounts_menu", None)
         if _alive(menu):
@@ -6710,7 +6969,7 @@ class MainWindow(QMainWindow):
         w = Worker(xodus.logout)
         w.done.connect(lambda _r: _alive(self) and self._refresh_store_row())
         w.failed.connect(lambda e: _alive(self) and self.error_box(
-            "Microsoft Store account", e))
+            tr("Microsoft Store account"), e))
         self._start_worker("store-account", w)
 
     # How long a sign-in may sit there before the launcher says something
@@ -6739,7 +6998,8 @@ class MainWindow(QMainWindow):
         from . import xodus
         self.ui_state["store_login_active"] = True
         self._refresh_store_row()
-        self.set_status("Finish the Microsoft sign-in in the window that opens…")
+        self.set_status(
+            tr("Finish the Microsoft sign-in in the window that opens…"))
         self._show_bar_busy()
         # Only the hint armed by *this* sign-in may fire: a second one
         # started later must not be talked about by the first one's timer.
@@ -6766,7 +7026,8 @@ class MainWindow(QMainWindow):
                 return
             self._store_not_owned = False
             self._refresh_accounts()
-            self.set_status("Microsoft account linked.", self.theme.green)
+            self.set_status(tr("Microsoft account linked."),
+                            self.theme.green)
             if then:
                 then()
 
@@ -6782,8 +7043,9 @@ class MainWindow(QMainWindow):
                 self.set_status(tr("Microsoft sign-in cancelled."),
                                 self.theme.gold)
                 return
-            self.set_status("Microsoft account not linked.", self.theme.red)
-            self.error_box("Microsoft account", message[:2000])
+            self.set_status(tr("Microsoft account not linked."),
+                            self.theme.red)
+            self.error_box(tr("Microsoft account"), message[:2000])
 
         page = self._auth_bridge.page.emit
         self._store_loading_text = ""
@@ -6797,13 +7059,14 @@ class MainWindow(QMainWindow):
 
     def _store_login_already_open(self):
         """Say where the sign-in that is already running went."""
-        box = self._box(QMessageBox.Warning, "Sign-in already open",
-                        "A Microsoft sign-in window is already open for the "
-                        "Minecraft download.\n\nFinish it, or close it — if "
-                        "it is stuck on a page that never stops loading, "
-                        "cancel it here and start it again.")
-        cancel = box.addButton("Cancel the sign-in", QMessageBox.DestructiveRole)
-        box.addButton("Keep waiting", QMessageBox.RejectRole)
+        box = self._box(QMessageBox.Warning, tr("Sign-in already open"),
+                        tr("A Microsoft sign-in window is already open for "
+                           "the Minecraft download.\n\nFinish it, or close "
+                           "it — if it is stuck on a page that never stops "
+                           "loading, cancel it here and start it again."))
+        cancel = box.addButton(tr("Cancel the sign-in"),
+                               QMessageBox.DestructiveRole)
+        box.addButton(tr("Keep waiting"), QMessageBox.RejectRole)
         box.exec()
         if box.clickedButton() is cancel:
             self._cancel_store_login()
@@ -6815,8 +7078,9 @@ class MainWindow(QMainWindow):
         if self.ui_state.get("store_login_token") != token:
             return
         self.set_status(
-            "Still waiting for the Microsoft sign-in. If its window is stuck "
-            "loading, cancel it from the account menu and try again.",
+            tr("Still waiting for the Microsoft sign-in. If its window is "
+               "stuck loading, cancel it from the account menu and try "
+               "again."),
             self.theme.gold)
 
     def _cancel_store_login(self):
@@ -6827,7 +7091,8 @@ class MainWindow(QMainWindow):
         failed() reports the cancellation once the process is gone.
         """
         from . import xodus
-        self.set_status("Closing the Microsoft sign-in window…", self.theme.gold)
+        self.set_status(tr("Closing the Microsoft sign-in window…"),
+                        self.theme.gold)
         w = Worker(xodus.cancel_login)
         w.done.connect(lambda closed: _alive(self)
                        and self._store_login_cancel_done(closed))
@@ -6849,9 +7114,7 @@ class MainWindow(QMainWindow):
         self._refresh_store_row()
         self.set_status(tr("Microsoft sign-in cancelled."), self.theme.gold)
 
-    def _offer_store_account_link(self, reason="",
-                                   title="Sign in to download Minecraft",
-                                   action="Sign in", decline="Not now"):
+    def _offer_store_account_link(self, reason="", title=None):
         """Offer the download's sign-in where it is actually missed.
 
         A choice that is really an action reads far better under its own name
@@ -6859,10 +7122,12 @@ class MainWindow(QMainWindow):
         out what "Yes" is about to do. Returns True only when they asked to
         sign in now.
         """
-        box = self._box(QMessageBox.Question, title,
-                        (f"{reason}\n\n" if reason else "") + STORE_LINK_EXPLAINER)
-        no = box.addButton(decline, QMessageBox.RejectRole)
-        yes = box.addButton(action, QMessageBox.AcceptRole)
+        box = self._box(QMessageBox.Question,
+                        title or tr("Sign in to download Minecraft"),
+                        (f"{reason}\n\n" if reason else "")
+                        + store_link_explainer())
+        no = box.addButton(tr("Not now"), QMessageBox.RejectRole)
+        yes = box.addButton(tr("Sign in"), QMessageBox.AcceptRole)
         box.setDefaultButton(yes)
         box.exec()
         return box.clickedButton() is not no
@@ -6880,9 +7145,9 @@ class MainWindow(QMainWindow):
         if self.ui_state.get("store_login_active") or xodus.signed_in():
             return False
         if self._offer_store_account_link(
-                "You are signed in for playing online. Minecraft itself is "
-                "downloaded with a second, separate sign-in.",
-                title="One more sign-in"):
+                tr("You are signed in for playing online. Minecraft itself "
+                   "is downloaded with a second, separate sign-in."),
+                title=tr("One more sign-in")):
             self._link_store_account(then=then)
             return True
         return False
@@ -6902,18 +7167,19 @@ class MainWindow(QMainWindow):
         Returns "signin" or "play".
         """
         if signed_out_by_update:
-            box = self._box(QMessageBox.Warning, "Sign in again to play online",
-                            UPDATE_SIGNED_OUT_EXPLAINER)
+            box = self._box(QMessageBox.Warning,
+                            tr("Sign in again to play online"),
+                            update_signed_out_explainer())
         else:
             box = self._box(QMessageBox.Warning,
-                            "Not signed in for online play",
-                            OFFLINE_PLAY_EXPLAINER)
-        again = QCheckBox("Don't warn me again")
+                            tr("Not signed in for online play"),
+                            offline_play_explainer())
+        again = QCheckBox(tr("Don't warn me again"))
         box.setCheckBox(again)
         # RejectRole so Escape lands here too: dismissing the warning leaves
         # the launcher doing what it did before the warning existed.
-        box.addButton("Play offline", QMessageBox.RejectRole)
-        sign = box.addButton("Sign in", QMessageBox.AcceptRole)
+        box.addButton(tr("Play offline"), QMessageBox.RejectRole)
+        sign = box.addButton(tr("Sign in"), QMessageBox.AcceptRole)
         box.setDefaultButton(sign)
         box.exec()
         if again.isChecked():
@@ -6921,6 +7187,18 @@ class MainWindow(QMainWindow):
         # Anything other than the explicit "Sign in" -- including a dismissal
         # with no button at all -- leaves PLAY doing what it has always done.
         return "signin" if box.clickedButton() is sign else "play"
+
+    def _offer_sign_in_again(self):
+        """PLAY with a saved sign-in Microsoft refused: sign in again, or
+        play offline. Returns "signin" or "play"."""
+        box = self._box(QMessageBox.Warning,
+                        tr("Microsoft refused the saved sign-in"),
+                        refused_sign_in_explainer())
+        box.addButton(tr("Play offline"), QMessageBox.RejectRole)
+        again = box.addButton(tr("Sign in again"), QMessageBox.AcceptRole)
+        box.setDefaultButton(again)
+        box.exec()
+        return "signin" if box.clickedButton() is again else "play"
 
     def _offer_unreachable_xbox_action(self) -> str:
         """Warn before launching when startup/retry Xbox Live verification failed."""
@@ -6955,6 +7233,18 @@ class MainWindow(QMainWindow):
         PLAY resumes on its own once that finishes.
         """
         if msa_signed_in():
+            if getattr(self, "_acct_mode", "in") == "relink":
+                # Its card says "Sign in again" either way; the question at
+                # PLAY is the offline warning, which a player can turn off.
+                if (not self.settings.get("warn_offline_play", True)
+                        or self._offer_sign_in_again() == "play"):
+                    return True
+                self.ui_state["play_after_signin"] = True
+                if _alive(getattr(self, "accounts_menu", None)):
+                    self.accounts_menu.close()
+                # In this mode the click retires the refused sign-in first.
+                self.acct_click()
+                return False
             if getattr(self, "_acct_health", "unknown") == "unreachable":
                 choice = self._offer_unreachable_xbox_action()
                 if choice == "play":
@@ -7204,10 +7494,18 @@ class MainWindow(QMainWindow):
                 fresh, error = msa_refresh_result(
                     token.get("refresh_token"), client_id=app_id)
                 if not fresh:
+                    # Said in the log as well as on the account card: the
+                    # card is gone by the time a report is written, and a
+                    # report without it could not tell why (#506).
                     if (error == "invalid_grant"
                             and account_epoch_is_current(epoch)):
+                        warn("Xbox Live check: Microsoft no longer accepts "
+                             "the sign-in saved on this computer; click "
+                             "'Sign in again' to make a new one.")
                         self._auth_bridge.refused.emit()
                     elif account_epoch_is_current(epoch):
+                        warn("Xbox Live check: the saved sign-in could not "
+                             f"be refreshed ({error or 'no answer'}).")
                         self._auth_bridge.unreachable.emit(str(error or ""))
                     return
                 saved = {"refresh_token": fresh["refresh_token"],
@@ -7230,6 +7528,7 @@ class MainWindow(QMainWindow):
                     raw = str(exc).strip()
                     if "tls handshake eof" in raw.lower():
                         raw = "TLS handshake EOF (login.live.com)"
+                    warn(f"Xbox Live check failed: {raw[:240] or type(exc).__name__}")
                     self._auth_bridge.unreachable.emit(raw[:240])
             finally:
                 self._warm_preauth_running = False
@@ -7244,7 +7543,7 @@ class MainWindow(QMainWindow):
         self._auth_dialog = dlg
 
         _frame, _tb, outer = wrap_ore_dialog(
-            dlg, "Sign in to Microsoft", self.theme
+            dlg, tr("Sign in to Microsoft"), self.theme
         )
 
         def on_close():
@@ -7254,9 +7553,10 @@ class MainWindow(QMainWindow):
             dlg.close()
         dlg.finished.connect(lambda _r: on_close())
 
-        head = QLabel("Sign in with Microsoft"); head.setObjectName("Title")
+        head = QLabel(tr("Sign in with Microsoft"))
+        head.setObjectName("Title")
         outer.addWidget(head)
-        sub = QLabel("Use the account that owns Minecraft.")
+        sub = QLabel(tr("Use the account that owns Minecraft."))
         sub.setObjectName("Sub")
         sub.setWordWrap(True)
         outer.addWidget(sub)
@@ -7266,7 +7566,7 @@ class MainWindow(QMainWindow):
         cv.setContentsMargins(18, 18, 18, 18)
         cv.setSpacing(12)
 
-        step1 = QLabel("1. Open the sign-in page")
+        step1 = QLabel(tr("1. Open the sign-in page"))
         step1.setStyleSheet("font-weight:700;")
         cv.addWidget(step1)
         # This dialog covers the window, so it says itself when no browser
@@ -7279,7 +7579,7 @@ class MainWindow(QMainWindow):
         unopened.hide()
         self._signin_unopened = unopened
 
-        open_signin = btn("Open Microsoft sign-in \u2197",
+        open_signin = btn(tr("Open Microsoft sign-in") + " \u2197",
                           lambda: opener.open_target(full_url, say=say),
                           kind="primary", h=42)
 
@@ -7296,7 +7596,7 @@ class MainWindow(QMainWindow):
         cv.addWidget(open_signin)
         cv.addWidget(unopened)
 
-        step2 = QLabel("2. Enter this code")
+        step2 = QLabel(tr("2. Enter this code"))
         step2.setStyleSheet("font-weight:700; margin-top:4px;")
         cv.addWidget(step2)
 
@@ -7310,19 +7610,23 @@ class MainWindow(QMainWindow):
         code_v.addWidget(code_lbl)
         cv.addWidget(code_pill)
 
-        self._copy_btn = btn("Copy code", lambda: self._copy_signin_code(code), kind="ghost", h=32)
+        self._copy_btn = btn(tr("Copy code"),
+                             lambda: self._copy_signin_code(code),
+                             kind="ghost", h=32)
         cv.addWidget(self._copy_btn)
 
         outer.addWidget(card)
 
-        waiting = QLabel("Waiting for you to finish signing in in your browser\u2026")
+        waiting = QLabel(
+            tr("Waiting for you to finish signing in in your browser…"))
         waiting.setObjectName("Muted")
         waiting.setWordWrap(True)
         outer.addWidget(waiting)
 
         close_row = QHBoxLayout()
         close_row.addStretch(1)
-        close_row.addWidget(btn("Cancel", dlg.close, kind="ghost", w=90, h=32))
+        close_row.addWidget(btn(tr("Cancel"), dlg.close, kind="ghost",
+                                w=90, h=32))
         outer.addLayout(close_row)
 
         dlg.resize(420, 420)
@@ -7331,8 +7635,9 @@ class MainWindow(QMainWindow):
     def _copy_signin_code(self, code):
         QApplication.clipboard().setText(code)
         if getattr(self, "_copy_btn", None):
-            self._copy_btn.setText("Copied \u2713")
-            QTimer.singleShot(1500, lambda: self._copy_btn.setText("Copy code"))
+            self._copy_btn.setText(tr("Copied") + " \u2713")
+            QTimer.singleShot(1500, lambda: _alive(self._copy_btn)
+                              and self._copy_btn.setText(tr("Copy code")))
 
     # ------------------------------------------------------------ play / kill
     def do_play(self, *, editor=False, hidden=False):
@@ -7355,7 +7660,8 @@ class MainWindow(QMainWindow):
                        "internet connection, then click the version beside "
                        "PLAY to read the list again.", why=why))
                 return
-            self.warn_box("No version selected", "Pick a Minecraft version first.")
+            self.warn_box(tr("No version selected"),
+                          tr("Pick a Minecraft version first."))
             return
         installing = self._installations_page
         if installing is not None and getattr(installing, "_installing", False):
@@ -7363,9 +7669,10 @@ class MainWindow(QMainWindow):
             # the launch could only fail -- and used to fail saying "other
             # games" were running (#412).
             self.warn_box(
-                "Installation in progress",
-                "A Minecraft build is being installed on the Installations "
-                "page. Wait for it to finish, or cancel it, then click PLAY.")
+                tr("Installation in progress"),
+                tr("A Minecraft build is being installed on the "
+                   "Installations page. Wait for it to finish, or cancel it, "
+                   "then click PLAY."))
             return
         if self.ui_state.get("store_login_active"):
             # The download needs the account that sign-in is for, so starting
@@ -7447,14 +7754,15 @@ class MainWindow(QMainWindow):
                 or not saves.preview_copy_pending()):
             return True
         box = self._box(
-            QMessageBox.Question, "Bring your worlds to Preview?",
-            "Minecraft Preview keeps its own worlds, settings and servers, "
-            "apart from Minecraft's, and has none yet.\n\n"
-            "Copy yours into it? Minecraft keeps the originals: a world "
-            "Preview opens is upgraded to a version Minecraft does not have "
-            "yet, so the two never share one.")
-        copy = box.addButton("Copy my worlds", QMessageBox.AcceptRole)
-        empty = box.addButton("Start Preview empty", QMessageBox.DestructiveRole)
+            QMessageBox.Question, tr("Bring your worlds to Preview?"),
+            tr("Minecraft Preview keeps its own worlds, settings and "
+               "servers, apart from Minecraft's, and has none yet.\n\n"
+               "Copy yours into it? Minecraft keeps the originals: a world "
+               "Preview opens is upgraded to a version Minecraft does not "
+               "have yet, so the two never share one."))
+        copy = box.addButton(tr("Copy my worlds"), QMessageBox.AcceptRole)
+        empty = box.addButton(tr("Start Preview empty"),
+                              QMessageBox.DestructiveRole)
         box.addButton(QMessageBox.Cancel)
         box.setDefaultButton(copy)
         box.exec()
@@ -7504,7 +7812,7 @@ class MainWindow(QMainWindow):
         if self.ui_state.get("window_gone"):
             QApplication.instance().quit()
             return
-        self.set_status("Minecraft closed.")
+        self.set_status(tr("Minecraft closed."))
         self.end_progress()
         self._set_busy(False)
         self._show_refused_sign_in()
@@ -7668,7 +7976,7 @@ class MainWindow(QMainWindow):
         worker = self._workers.get("play")
         if isinstance(worker, LaunchWorker) and worker.isRunning() \
                 and worker.cancel():
-            self.set_status("Stopping the download…", self.theme.gold)
+            self.set_status(tr("Stopping the download…"), self.theme.gold)
             return
         kill_wine()
 
@@ -7689,10 +7997,10 @@ class MainWindow(QMainWindow):
         self.ui_state.pop("store_signin_offered", None)
         log._LOG_SINK(f"xx {message}")
         if self.ui_state.get("window_gone"):
-            desktop_notify(message[:400], "Minecraft could not start")
+            desktop_notify(message[:400], tr("Minecraft could not start"))
             QApplication.instance().quit()
             return
-        self.set_status("Minecraft could not start.", self.theme.red)
+        self.set_status(tr("Minecraft could not start."), self.theme.red)
         self.end_progress()
         self._set_busy(False)
         # PLAY resumes by itself after an acknowledgement, once: should that
@@ -7704,13 +8012,13 @@ class MainWindow(QMainWindow):
             ack = None
         if ack and ack.can_acknowledge and not resumed:
             self._offer_gpu_ack(ack, prefix=message[:2000] + "\n\n",
-                                 title="Minecraft could not start",
+                                 title=tr("Minecraft could not start"),
                                  then=self._play_again_after_ack)
         else:
             # With the way to report it one click away (see error_box).
             # With the way to report it one click away (see error_box), but
             # only for what the launcher may have got wrong.
-            self.error_box("Minecraft could not start", message[:2000],
+            self.error_box(tr("Minecraft could not start"), message[:2000],
                            report=report)
         self._offer_pending_restart()
 
@@ -7733,7 +8041,7 @@ class MainWindow(QMainWindow):
             # was modal: this is a matter of milliseconds.
             previous.wait(5000)
         self.ui_state["gpu_ack_resumed"] = True
-        self.set_status("Acknowledged — starting Minecraft…")
+        self.set_status(tr("Acknowledged — starting Minecraft…"))
         self.do_play()
 
     def _store_signin_needed(self, message):
@@ -7747,18 +8055,19 @@ class MainWindow(QMainWindow):
         self.ui_state["launch_active"] = False
         log._LOG_SINK(f"xx {message}")
         if self.ui_state.get("window_gone"):
-            desktop_notify(message[:400], "Minecraft could not start")
+            desktop_notify(message[:400], tr("Minecraft could not start"))
             QApplication.instance().quit()
             return
         self.end_progress()
         self._set_busy(False)
-        self.set_status("Microsoft sign-in needed to download Minecraft.",
+        self.set_status(tr("Microsoft sign-in needed to download Minecraft."),
                         self.theme.gold)
         if self.ui_state.pop("store_signin_offered", False):
             # PLAY already went through the sign-in once for this attempt and
             # the download still says there is no account. Offering the same
             # window again is the loop from issue #214, not a fix.
-            self.error_box("Minecraft could not be downloaded", message[:2000])
+            self.error_box(tr("Minecraft could not be downloaded"),
+                           message[:2000])
         elif self._offer_store_account_link(message):
             self.ui_state["store_signin_offered"] = True
             self._link_store_account(then=self.do_play)
@@ -7780,8 +8089,7 @@ class MainWindow(QMainWindow):
         self.play_btn.style().polish(self.play_btn)
         self.play_btn.update()
 
-    def _offer_gpu_ack(self, ack_status, prefix="", title="Acknowledge previous GPU incident",
-                       then=None):
+    def _offer_gpu_ack(self, ack_status, prefix="", title=None, then=None):
         return _offer_gpu_incident_acknowledgement(
             self, ack_status, prefix=prefix, title=title, then=then)
 
@@ -7890,6 +8198,9 @@ class MainWindow(QMainWindow):
         lang_row = QHBoxLayout()
         lang_row.setSpacing(10)
         self.lang_combo = SettingComboBox()
+        # A screen reader names a dropdown by the label tied to it; its
+        # own name is the item it shows.
+        lang_sec.title.setBuddy(self.lang_combo)
         self.lang_combo.setMinimumWidth(216)
         self.lang_combo.setFixedHeight(36)
         cur_lang = i18n.get_language()
@@ -7945,7 +8256,9 @@ class MainWindow(QMainWindow):
             sw.setCheckable(True)
             sw.setFixedSize(30, 30)
             sw.setCursor(Qt.PointingHandCursor)
-            sw.setAccessibleName(tr("Accent {color}", color=hexv))
+            colour_name = _accent_name(hexv)
+            sw.setAccessibleName(colour_name)
+            sw.setToolTip(colour_name)
             sw.clicked.connect(lambda _=False, h=hexv: self._pick_accent(h))
             self._accent_group.addButton(sw)
             self._accent_swatches[hexv] = sw
@@ -7959,6 +8272,7 @@ class MainWindow(QMainWindow):
             QIcon(icons.pixmap("plus", "#ffffff", 14)))
         self.accent_custom_btn.setIconSize(QSize(14, 14))
         self.accent_custom_btn.setAccessibleName(tr("Custom accent colour"))
+        self.accent_custom_btn.setToolTip(tr("Custom accent colour"))
         self.accent_custom_btn.clicked.connect(self._pick_accent_custom)
         self._accent_group.addButton(self.accent_custom_btn)
         accent_row.addWidget(self.accent_custom_btn)
@@ -8205,8 +8519,8 @@ class MainWindow(QMainWindow):
 
     def _replace_cover(self, edition_key: str):
         from .gui_cover import (  # noqa: PLC0415
-            IMAGE_FILE_FILTER,
             CoverCropDialog,
+            image_file_filter,
             save_cover_image,
         )
 
@@ -8218,8 +8532,8 @@ class MainWindow(QMainWindow):
             img = QImage(paths[0])
             if img.isNull():
                 OreMessageBox.warning(
-                    self, "Could not open image",
-                    "The selected file is not a supported image format."
+                    self, tr("Could not open image"),
+                    tr("The selected file is not a supported image format.")
                 )
                 return
 
@@ -8239,7 +8553,8 @@ class MainWindow(QMainWindow):
             try:
                 save_cover_image(dlg.result_image, dest)
             except OSError as exc:
-                OreMessageBox.warning(self, "Could not save cover", str(exc))
+                OreMessageBox.warning(self, tr("Could not save cover"),
+                                      str(exc))
                 return
 
             self._refresh_cover_previews()
@@ -8251,8 +8566,8 @@ class MainWindow(QMainWindow):
 
         pick_paths(
             self,
-            f"Select cover image for {label}",
-            IMAGE_FILE_FILTER,
+            tr("Select cover image for {edition}", edition=label),
+            image_file_filter(),
             on_chosen,
             multiple=False,
         )
@@ -8351,10 +8666,9 @@ class MainWindow(QMainWindow):
             self.installations_page.set_backups([], summary)
             return
         total = sum(backup.get("size") or 0 for backup in backups)
-        summary = (
-            f"{len(backups)} backup{'s' if len(backups) != 1 else ''}, "
-            f"{self._fmt_size(total)} in total."
-        )
+        summary = trn("{n} backup, {size} in total.",
+                      "{n} backups, {size} in total.", len(backups),
+                      size=self._fmt_size(total))
         self.installations_page.set_backups(backups, summary)
 
     def refresh_backups(self):
@@ -8376,22 +8690,25 @@ class MainWindow(QMainWindow):
         edition = saves.EDITION_NAMES.get(backup.get("edition"), "Minecraft")
         reason = backup.get("reason")
         if reason == "version-change" and backup.get("version"):
-            return f"{edition}, before {backup['version']}"
+            return tr("{edition}, before {version}", edition=edition,
+                      version=backup["version"])
         if reason == "before-restore":
-            return f"{edition}, before a restore"
+            return tr("{edition}, before a restore", edition=edition)
         if reason == "before-preview-copy":
-            return f"{edition}, before the copy from Minecraft"
+            return tr("{edition}, before the copy from Minecraft",
+                      edition=edition)
         if reason == "after-interrupted-swap":
-            return f"{edition}, made while a restore was interrupted"
+            return tr("{edition}, made while a restore was interrupted",
+                      edition=edition)
         return edition
 
     def _backup_notes(self, backup):
         notes = [time.strftime("%Y-%m-%d %H:%M",
                                time.localtime(backup.get("created") or 0))]
         if backup.get("reason") == "version-change" and backup.get("previous"):
-            notes.append(f"saved by {backup['previous']}")
+            notes.append(tr("saved by {version}", version=backup["previous"]))
         worlds = backup.get("worlds") or 0
-        notes.append(f"{worlds} world{'s' if worlds != 1 else ''}")
+        notes.append(trn("{n} world", "{n} worlds", worlds))
         notes.append(self._fmt_size(backup.get("size") or 0))
         return "  ·  ".join(notes)
 
@@ -8414,9 +8731,11 @@ class MainWindow(QMainWindow):
         text.addWidget(notes)
         layout.addLayout(text, 1)
 
-        layout.addWidget(btn("Open", lambda: self._open_folder(backup["path"]),
+        layout.addWidget(btn(tr("Open"),
+                             lambda: self._open_folder(backup["path"]),
                              kind="ghost-small", w=64, h=28))
-        layout.addWidget(btn("Restore", lambda: self._restore_backup(backup),
+        layout.addWidget(btn(tr("Restore"),
+                             lambda: self._restore_backup(backup),
                              kind="ghost-small", w=76, h=28))
         return row
 
@@ -8439,37 +8758,41 @@ class MainWindow(QMainWindow):
             return
         edition = saves.EDITION_NAMES.get(backup.get("edition"), "Minecraft")
         box = self._box(
-            QMessageBox.Question, f"Restore {self._backup_title(backup)}?",
-            f"Your {edition} worlds, settings and servers go back to how "
-            f"they were on {self._backup_notes(backup).split('  ·  ')[0]}."
-            "\n\nWhat is there now is backed up first, so this can be "
-            "undone from this list.")
-        restore = box.addButton("Restore", QMessageBox.AcceptRole)
-        box.addButton("Cancel", QMessageBox.RejectRole)
+            QMessageBox.Question,
+            tr("Restore {backup}?", backup=self._backup_title(backup)),
+            tr("Your {edition} worlds, settings and servers go back to how "
+               "they were on {date}.\n\nWhat is there now is backed up "
+               "first, so this can be undone from this list.",
+               edition=edition,
+               date=self._backup_notes(backup).split("  ·  ")[0]))
+        restore = box.addButton(tr("Restore"), QMessageBox.AcceptRole)
+        box.addButton(tr("Cancel"), QMessageBox.RejectRole)
         box.exec()
         if box.clickedButton() is not restore:
             return
-        self.backups_summary.setText("Restoring…")
+        self.backups_summary.setText(tr("Restoring…"))
         self._run_saved_data_job(
             "backup-restore", saves.restore_backup, backup["path"],
-            done=f"{edition} worlds and settings restored.",
-            title="Restore backup")
+            done=tr("{edition} worlds and settings restored.",
+                    edition=edition),
+            title=tr("Restore backup"))
 
     def _copy_to_preview(self):
         if self._saved_data_blocked(
                 tr("Close the game before you copy your worlds.")):
             return
         if not self.question_box(
-                "Copy your worlds to Preview?",
-                "Minecraft Preview gets a copy of Minecraft's worlds, "
-                "settings and servers in place of its own. What Preview has "
-                "now is backed up first, and Minecraft keeps its originals."):
+                tr("Copy your worlds to Preview?"),
+                tr("Minecraft Preview gets a copy of Minecraft's worlds, "
+                   "settings and servers in place of its own. What Preview "
+                   "has now is backed up first, and Minecraft keeps its "
+                   "originals.")):
             return
-        self.backups_summary.setText("Copying into Preview…")
+        self.backups_summary.setText(tr("Copying into Preview…"))
         self._run_saved_data_job(
             "preview-copy", saves.copy_to_preview_when_idle,
-            done="Minecraft Preview now has a copy of your worlds.",
-            title="Copy to Preview")
+            done=tr("Minecraft Preview now has a copy of your worlds."),
+            title=tr("Copy to Preview"))
 
     def _run_saved_data_job(self, slot, func, *args, done, title):
         worker = Worker(func, *args)
@@ -8500,32 +8823,33 @@ class MainWindow(QMainWindow):
         """
         if not _alive(getattr(self, "builds_summary", None)):
             return
-        self.builds_summary.setText("Reading what is installed…")
+        self.builds_summary.setText(tr("Reading what is installed…"))
         worker = Worker(installed_builds)
         worker.done.connect(
             lambda builds: _alive(self) and self._show_builds(builds))
         worker.failed.connect(
             lambda message: _alive(self) and self.builds_summary.setText(
-                f"Could not read the installed builds: {message}"))
+                tr("Could not read the installed builds: {message}",
+                   message=message)))
         self._start_worker("builds", worker)
 
     def _show_builds(self, builds):
         if not _alive(getattr(self, "installations_page", None)):
             return
         if not builds:
-            summary = (
-                "No Minecraft build is installed yet — PLAY downloads the "
-                "version selected on the main screen."
-            )
+            summary = tr(
+                "No Minecraft build is installed yet — {play} downloads the "
+                "version selected on the main screen.", play=tr("PLAY"))
             self.installations_page.set_builds([], summary)
             return
         total = sum(build["size"] or 0 for build in builds)
-        summary = (f"{len(builds)} build{'s' if len(builds) != 1 else ''} "
-                   f"installed, {self._fmt_size(total)} in total.")
+        summary = trn("{n} build installed, {size} in total.",
+                      "{n} builds installed, {size} in total.", len(builds),
+                      size=self._fmt_size(total))
         # The figure the whole tab is about: what removing one would buy.
         try:
-            summary += (f" {self._fmt_size(shutil.disk_usage(str(GAMES)).free)}"
-                        " free on this drive.")
+            free = self._fmt_size(shutil.disk_usage(str(GAMES)).free)
+            summary += " " + tr("{size} free on this drive", size=free) + "."
         except OSError:
             pass
         self.installations_page.set_builds(builds, summary)
@@ -8596,6 +8920,7 @@ class MainWindow(QMainWindow):
         label.setToolTip(tip)
         row.addWidget(label)
         combo = SettingComboBox()
+        label.setBuddy(combo)
         combo.setToolTip(tip)
         combo.addItem(tr("Automatic (system default)"), gpus.AUTO)
         try:
@@ -8603,14 +8928,15 @@ class MainWindow(QMainWindow):
         except Exception:
             cards = []
         for card in cards:
-            suffix = " — runs the display" if card.boot_vga else ""
+            suffix = " — " + tr("runs the display") if card.boot_vga else ""
             combo.addItem(f"{card.name} ({card.slot}){suffix}", card.slot)
         current = str(self.settings.get(gpus.SETTING) or gpus.AUTO)
         index = combo.findData(current)
         if index < 0:
             # Chosen once, gone since (an eGPU): say so rather than show
             # Automatic for a setting that still names a card.
-            combo.addItem(f"Card not found ({current})", current)
+            combo.addItem(tr("Card not found ({card})", card=current),
+                          current)
             index = combo.count() - 1
         combo.setCurrentIndex(index)
         combo.currentIndexChanged.connect(
@@ -8757,13 +9083,16 @@ class MainWindow(QMainWindow):
         env = card_section(v, tr("Environment"))
         env.addWidget(QLabel(tr("Custom environment variables")))
         env_entry = QLineEdit(self.settings.get("custom_env") or "")
-        env_entry.setPlaceholderText("e.g., PROTON_USE_WINED3D=1 KEY=VALUE")
+        env_entry.setPlaceholderText(
+            tr("e.g. {example}", example="PROTON_USE_WINED3D=1 KEY=VALUE"))
         env_entry.textChanged.connect(lambda t: self._save_setting("custom_env", t))
         env.addWidget(env_entry)
 
         env.addWidget(QLabel(tr("Gamescope arguments")))
         gs_entry = QLineEdit(self.settings.get("gamescope") or "")
-        gs_entry.setPlaceholderText("1 for auto, or e.g. -w 1920 -h 1080 -f")
+        gs_entry.setPlaceholderText(
+            tr("1 for auto, or e.g. {example}",
+               example="-w 1920 -h 1080 -f"))
         gs_entry.textChanged.connect(lambda t: self._save_setting("gamescope", t))
         env.addWidget(gs_entry)
 
@@ -8786,8 +9115,10 @@ class MainWindow(QMainWindow):
             v, tr("Game engine"),
             tr("Automatic plays with the engine this version of BedrockOnLinux was made with, and moves to the next one with each update. Choose another published engine to try a newer one before it is the default, or to go back to an older one. It is downloaded at the next PLAY and checked against the SHA-256 published with it."))
         row = QHBoxLayout()
-        row.addWidget(QLabel(tr("Engine:")))
+        engine_label = QLabel(tr("Engine:"))
+        row.addWidget(engine_label)
         combo = SettingComboBox()
+        engine_label.setBuddy(combo)
         combo.setToolTip(tr("Find engines asks GitHub which ones are published."))
         self.engine_rev_combo = combo
         self._fill_engine_choices(None)
@@ -8830,24 +9161,37 @@ class MainWindow(QMainWindow):
         combo.blockSignals(True)
         try:
             combo.clear()
-            combo.addItem(f"Automatic — {self._engine_name(WINEGDK_BUILD_REV)}"
-                          " (recommended)", "")
+            combo.addItem(
+                tr("Automatic — {engine} (recommended)",
+                   engine=self._engine_name(WINEGDK_BUILD_REV)), "")
             listed = set()
             for item in engines or ():
                 if item["pinned"]:
                     continue
-                how = ("newer than this version's" if item["newer"]
-                       else "older")
-                when = f", published {item['date']}" if item["date"] else ""
-                combo.addItem(f"{self._engine_name(item['rev'])} — {how}"
-                              f"{when}", item["rev"])
+                name = self._engine_name(item["rev"])
+                if item["newer"] and item["date"]:
+                    label = tr("{engine} — newer than this version's, "
+                               "published {date}", engine=name,
+                               date=item["date"])
+                elif item["newer"]:
+                    label = tr("{engine} — newer than this version's",
+                               engine=name)
+                elif item["date"]:
+                    label = tr("{engine} — older, published {date}",
+                               engine=name, date=item["date"])
+                else:
+                    label = tr("{engine} — older", engine=name)
+                combo.addItem(label, item["rev"])
                 combo.setItemData(combo.count() - 1, item["rev"],
                                   Qt.ItemDataRole.ToolTipRole)
                 listed.add(item["rev"])
             if chosen and chosen not in listed:
-                combo.addItem(f"{self._engine_name(chosen)} — chosen"
-                              + (", not published any more"
-                                 if engines is not None else ""), chosen)
+                combo.addItem(
+                    tr("{engine} — chosen, not published any more",
+                       engine=self._engine_name(chosen))
+                    if engines is not None else
+                    tr("{engine} — chosen", engine=self._engine_name(chosen)),
+                    chosen)
             index = combo.findData(chosen or "")
             combo.setCurrentIndex(max(index, 0))
         finally:
@@ -8869,9 +9213,11 @@ class MainWindow(QMainWindow):
             return
         chosen = engine_arch.chosen_rev(self.settings, environ={})
         note.setText(
-            f"⚠ {self._engine_name(chosen)} is not the engine this version "
-            "was made with. It takes effect at the next PLAY. If Minecraft "
-            "does not start or does not sign in, choose Automatic again."
+            "⚠ " + tr("{engine} is not the engine this version was made "
+                      "with. It takes effect at the next {play}. If "
+                      "Minecraft does not start or does not sign in, choose "
+                      "Automatic again.",
+                      engine=self._engine_name(chosen), play=tr("PLAY"))
             if chosen else "")
         note.setVisible(bool(chosen))
 
@@ -8939,25 +9285,31 @@ class MainWindow(QMainWindow):
         if not engine_arch.offered():
             return None
         hard = engine_arch.problem(environ={}, failures=False)
+        # ``hard`` is bol.engine_arch's own words, which the command line
+        # says too.
         engine = card_section(
-            v, "ARM engine",
-            hard or "With the ARM engine, Wine and the graphics run natively "
-            "on this ARM computer, and FEX-Emu translates only the game. "
-            "With the x86-64 engine, all of it runs through the x86-64 "
-            "emulator. Automatic takes the ARM engine for a new setup, and "
-            "keeps the x86-64 engine for a Wine prefix the x86-64 engine "
-            "already made. The x86-64 engine also takes over when the ARM "
-            "one cannot create the Wine prefix.")
+            v, tr("ARM engine"),
+            hard or tr(
+                "With the ARM engine, Wine and the graphics run natively on "
+                "this ARM computer, and FEX-Emu translates only the game. "
+                "With the x86-64 engine, all of it runs through the x86-64 "
+                "emulator. Automatic takes the ARM engine for a new setup, "
+                "and keeps the x86-64 engine for a Wine prefix the x86-64 "
+                "engine already made. The x86-64 engine also takes over when "
+                "the ARM one cannot create the Wine prefix."))
         row = QHBoxLayout()
-        row.addWidget(QLabel(tr("Engine:")))
+        engine_label = QLabel(tr("Engine:"))
+        row.addWidget(engine_label)
         combo = SettingComboBox()
-        combo.setToolTip("Takes effect at the next PLAY, which downloads the "
-                         "engine the first time.")
+        engine_label.setBuddy(combo)
+        combo.setToolTip(tr("Takes effect at the next {play}, which "
+                            "downloads the engine the first time.",
+                            play=tr("PLAY")))
         self.engine_arch_combo = combo
         self._fill_engine_arch_choices()
         combo.currentIndexChanged.connect(self._save_engine_arch)
         row.addWidget(combo, 1)
-        retry = btn("Try the ARM engine again", self._retry_arm_engine,
+        retry = btn(tr("Try the ARM engine again"), self._retry_arm_engine,
                     kind="ghost", w=190, h=30)
         self.engine_arch_retry_btn = retry
         row.addWidget(retry)
@@ -8978,12 +9330,14 @@ class MainWindow(QMainWindow):
         try:
             combo.clear()
             combo.addItem(
-                "Automatic — " + ("ARM engine"
-                                  if automatic == engine_arch.ARM64EC
-                                  else "x86-64 engine"),
+                tr("Automatic — {engine}",
+                   engine=tr("ARM engine")
+                   if automatic == engine_arch.ARM64EC
+                   else tr("x86-64 engine")),
                 engine_arch.AUTO)
-            combo.addItem("ARM engine (experimental)", engine_arch.ARM64EC)
-            combo.addItem("x86-64 engine (emulated)", engine_arch.X86_64)
+            combo.addItem(tr("ARM engine (experimental)"),
+                          engine_arch.ARM64EC)
+            combo.addItem(tr("x86-64 engine (emulated)"), engine_arch.X86_64)
             # It cannot run here: nothing to choose, but one already chosen
             # can still be left.
             if (engine_arch.problem(environ={}, failures=False)
@@ -9119,11 +9473,13 @@ class MainWindow(QMainWindow):
         if self._relocate_blocked():
             return
         if not is_relocation_allowed():
-            self.error_box("Relocation disabled",
-                "BOL_HOME is set in the environment. The location cannot be "
-                "changed via the GUI.")
+            self.error_box(
+                tr("Relocation disabled"),
+                tr("BOL_HOME is set in the environment. The location cannot "
+                   "be changed via the GUI."))
             return
-        chosen = QFileDialog.getExistingDirectory(self, "Choose a folder for BedrockOnLinux's files")
+        chosen = QFileDialog.getExistingDirectory(
+            self, tr("Choose a folder for BedrockOnLinux's files"))
         if not chosen:
             return
         old_dir = Path(get_install_location())
@@ -9131,25 +9487,27 @@ class MainWindow(QMainWindow):
         if paths_overlap(old_dir, new_dir):
             if old_dir.resolve() == new_dir.resolve():
                 return
-            self.error_box("Invalid location",
-                "The new location can't be inside the current location "
-                "(or the other way around). Choose a separate folder.")
+            self.error_box(
+                tr("Invalid location"),
+                tr("The new location can't be inside the current location "
+                   "(or the other way around). Choose a separate folder."))
             return
 
-        warning_msg = (
-            "Game Location Change\n\n"
-            f"Current location: {old_dir}\nNew location: {new_dir}\n\n"
-            "Your worlds, saves, settings, and login tokens will be moved.\n"
-            "The game engine will be re-downloaded for compatibility.\n\n"
-            "Proceed with relocation?")
-        if not self.question_box("Confirm Relocation", warning_msg):
+        warning_msg = tr(
+            "Game Location Change\n\nCurrent location: {old}\nNew location: "
+            "{new}\n\nYour worlds, saves, settings, and login tokens will be "
+            "moved.\nThe game engine will be re-downloaded for "
+            "compatibility.\n\nProceed with relocation?",
+            old=str(old_dir), new=str(new_dir))
+        if not self.question_box(tr("Confirm Relocation"), warning_msg):
             return
 
         existing_data = any((new_dir / item).exists() for item in DIRS_TO_MOVE + FILES_TO_MOVE)
         if existing_data and not self.question_box(
-                "Existing data detected",
-                "The new location already contains user data. Proceeding will "
-                "overwrite matching folders (backed up with .old). Continue?"):
+                tr("Existing data detected"),
+                tr("The new location already contains user data. Proceeding "
+                   "will overwrite matching folders (backed up with .old). "
+                   "Continue?")):
             return
 
         total_size = 0
@@ -9166,16 +9524,18 @@ class MainWindow(QMainWindow):
         try:
             free_space = shutil.disk_usage(new_path).free
         except Exception as e:
-            self.error_box("Could not check free space", str(e))
+            self.error_box(tr("Could not check free space"), str(e))
             return
         if total_size > free_space:
-            self.error_box("Not enough free space",
-                f"The new location has {self._fmt_size(free_space)} free, but "
-                f"you need {self._fmt_size(total_size)}.")
+            self.error_box(
+                tr("Not enough free space"),
+                tr("The new location has {free} free, but you need {need}.",
+                   free=self._fmt_size(free_space),
+                   need=self._fmt_size(total_size)))
             return
 
         self.ui_state["busy"] = True
-        self._set_loc_status("Moving user data…")
+        self._set_loc_status(tr("Moving user data…"))
 
         def work():
             with prefix_operation_lock("relocate user data"):
@@ -9188,15 +9548,19 @@ class MainWindow(QMainWindow):
             self._set_loc_status("")
             self.loc_label.setText(str(new_dir))
             self._refresh_free_space()
-            self.info_box("Relocation Successful",
-                "User data moved successfully. The engine will be re-downloaded "
-                "on the next start. The launcher will now restart.")
+            self.info_box(
+                tr("Relocation Successful"),
+                tr("User data moved successfully. The engine will be "
+                   "re-downloaded on the next start. The launcher will now "
+                   "restart."))
             self.relaunch_app()
 
         def fail(msg):
             self.ui_state["busy"] = False
             self._set_loc_status("")
-            self.error_box("Relocation Error", f"Could not relocate user data:\n{msg}")
+            self.error_box(tr("Relocation Error"),
+                           tr("Could not relocate user data:\n{message}",
+                              message=msg))
 
         w.done.connect(ok)
         w.failed.connect(fail)
@@ -9206,21 +9570,26 @@ class MainWindow(QMainWindow):
         if self._relocate_blocked():
             return
         if not is_relocation_allowed():
-            self.error_box("Relocation disabled",
-                "BOL_HOME is set in the environment. The location cannot be "
-                "reset via the GUI.")
+            self.error_box(
+                tr("Relocation disabled"),
+                tr("BOL_HOME is set in the environment. The location cannot "
+                   "be reset via the GUI."))
             return
         if get_install_location() == default_install_location():
             return
-        if not self.question_box("Reset location",
-                f"Reset to the default location ({default_install_location()})?\n\n"
-                "This only clears the saved preference — it does not move or "
-                "delete any files. Restart required."):
+        if not self.question_box(
+                tr("Reset location"),
+                tr("Reset to the default location ({path})?\n\nThis only "
+                   "clears the saved preference — it does not move or delete "
+                   "any files. Restart required.",
+                   path=default_install_location())):
             return
         clear_install_location()
         self.loc_label.setText(default_install_location())
         self._refresh_free_space()
-        self.info_box("Reset Complete", "Location reset to default. The launcher will now restart.")
+        self.info_box(tr("Reset Complete"),
+                      tr("Location reset to default. The launcher will now "
+                         "restart."))
         self.relaunch_app()
 
     def _build_tools_tab(self) -> QWidget:
@@ -9252,6 +9621,7 @@ class MainWindow(QMainWindow):
         mode_layout.addWidget(mode_label)
 
         self.dll_mode_combo = SettingComboBox()
+        mode_label.setBuddy(self.dll_mode_combo)
         self.dll_mode_combo.addItem(tr("File"), "file")
         self.dll_mode_combo.addItem(tr("Download"), "url")
         current_mode = self.settings.get("injector_dll_type", "file")
@@ -9404,55 +9774,64 @@ class MainWindow(QMainWindow):
         if not usable:
             self.info_box(
                 "BetterRTX",
-                "No BetterRTX preset is made for this Minecraft version yet "
-                f"(its shaders are format {version}; the newest presets are "
-                "made for an older version). Try again after BetterRTX "
-                "updates, or play a Minecraft version a preset was made for.")
+                tr("No BetterRTX preset is made for this Minecraft version "
+                   "yet (its shaders are format {version}; the newest "
+                   "presets are made for an older version). Try again after "
+                   "BetterRTX updates, or play a Minecraft version a preset "
+                   "was made for.", version=version))
             return
         labels = [p["name"] + ("" if p["material_version"] is not None
-                               else "  (older preset)") for p in usable]
-        header = (f"Installed now: {current['installed']}\n\n"
-                  if current.get("installed") else "")
+                               else "  " + tr("(older preset)"))
+                  for p in usable]
+        header = (tr("Installed now: {preset}", preset=current["installed"])
+                  + "\n\n" if current.get("installed") else "")
         label, chosen = OreInputDialog.getItem(
-            self, "BetterRTX", header + "Preset to install:", labels, 0, False)
+            self, "BetterRTX", header + tr("Preset to install:"), labels, 0,
+            False)
         if not chosen:
             return
         preset = usable[labels.index(label)]
         self._betterrtx_job(
             "betterrtx-install", lambda: betterrtx.install_preset(preset),
             lambda _game: self.info_box(
-                "BetterRTX", f"{preset['name']} is installed. Use the Ray "
-                "Traced graphics mode in a ray tracing world to see it."))
+                "BetterRTX",
+                tr("{preset} is installed. Use the Ray Traced graphics mode "
+                   "in a ray tracing world to see it.",
+                   preset=preset["name"])))
 
     def _do_betterrtx_rtpack(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Install a BetterRTX pack", "",
-            "BetterRTX pack (*.rtpack *.zip);;All files (*.*)")
+            self, tr("Install a BetterRTX pack"), "",
+            tr("BetterRTX pack") + " (*.rtpack *.zip);;"
+            + tr("All files") + " (*.*)")
         if not path:
             return
         self._betterrtx_job(
             "betterrtx-install", lambda: betterrtx.install_rtpack(path),
             lambda _game: self.info_box(
-                "BetterRTX", f"{Path(path).stem} is installed."))
+                "BetterRTX",
+                tr("{preset} is installed.", preset=Path(path).stem)))
 
     def _do_betterrtx_restore(self):
         self._betterrtx_job(
             "betterrtx-restore", betterrtx.restore,
             lambda changed: self.info_box(
                 "BetterRTX",
-                "Minecraft's own ray tracing shaders are back." if changed
-                else "BetterRTX is not installed in this Minecraft version."))
+                tr("Minecraft's own ray tracing shaders are back.") if changed
+                else tr("BetterRTX is not installed in this Minecraft "
+                        "version.")))
 
     def _do_import(self, files=None):
         if not files:
-            pick_paths(self, "Import Minecraft content",
-                       "Minecraft content (*.mcpack *.mcaddon *.mcworld "
-                       "*.mctemplate *.mcskin *.zip);;Minecraft for Windows "
-                       "UWP package (*.appx *.msix *.appxbundle "
-                       "*.msixbundle);;All files (*.*)",
+            pick_paths(self, tr("Import Minecraft content"),
+                       tr("Minecraft content") + " (*.mcpack *.mcaddon "
+                       "*.mcworld *.mctemplate *.mcskin *.zip);;"
+                       + tr("Minecraft for Windows UWP package")
+                       + " (*.appx *.msix *.appxbundle *.msixbundle);;"
+                       + tr("All files") + " (*.*)",
                        self._do_import)
             return
-        self.tools_status_label.setText("Importing…")
+        self.tools_status_label.setText(tr("Importing…"))
         from .gui_content import import_problem, import_summary  # noqa: PLC0415
 
         def work():
@@ -9469,11 +9848,12 @@ class MainWindow(QMainWindow):
             self.tools_status_label.setText("")
             if any(item.startswith("Minecraft build:") for item in done):
                 self.refresh_versions()
-            self.info_box("Import", import_summary(done, errs, running))
+            self.info_box(tr("Import"), import_summary(done, errs, running))
 
         def failed(message):
             self.tools_status_label.setText("")
-            self.error_box("Import", f"Could not import:\n{message}")
+            self.error_box(tr("Import"), tr("Could not import:\n{message}",
+                                            message=message))
 
         w = Worker(work)
         w.done.connect(finished)
@@ -9482,16 +9862,19 @@ class MainWindow(QMainWindow):
 
     def _do_inject(self):
         if not _mc_running():
-            self.warn_box("DLL injector",
-                "Start Minecraft first and wait for the main menu, then inject.")
+            self.warn_box(
+                tr("DLL injector"),
+                tr("Start Minecraft first and wait for the main menu, then "
+                   "inject."))
             return
         last = self.settings.get("injector_dll") or ""
-        dll, _ = QFileDialog.getOpenFileName(self, "Choose a client .dll to inject",
-                                              str(Path(last).parent) if last else "",
-                                              "Client DLL (*.dll);;All files (*.*)")
+        dll, _ = QFileDialog.getOpenFileName(
+            self, tr("Choose a client .dll to inject"),
+            str(Path(last).parent) if last else "",
+            tr("Client DLL") + " (*.dll);;" + tr("All files") + " (*.*)")
         if not dll:
             return
-        self.tools_status_label.setText("Injecting…")
+        self.tools_status_label.setText(tr("Injecting…"))
 
         def work():
             return run_injector(dll)
@@ -9501,12 +9884,15 @@ class MainWindow(QMainWindow):
             # reassigns self.settings, which the GUI thread reads.
             self._save_setting("injector_dll", dll)
             self.tools_status_label.setText("")
-            self.info_box("DLL injector", f"Injected {name} into Minecraft. ✓\n\n"
-                           "(Native / AppImage only — not inside the Flatpak sandbox.)")
+            self.info_box(
+                tr("DLL injector"),
+                tr("Injected {name} into Minecraft. ✓\n\n(Native / AppImage "
+                   "only — not inside the Flatpak sandbox.)", name=name))
 
         def failed(msg):
             self.tools_status_label.setText("")
-            self.error_box("DLL injector", f"Couldn't inject:\n{msg}")
+            self.error_box(tr("DLL injector"),
+                           tr("Couldn't inject:\n{message}", message=msg))
 
         w = Worker(work)
         w.done.connect(finished)
@@ -9527,9 +9913,10 @@ class MainWindow(QMainWindow):
 
     def _do_browse_dll(self):
         last = self.settings.get("injector_dll_path") or ""
-        dll, _ = QFileDialog.getOpenFileName(self, "Choose a client .dll to inject",
-                                              str(Path(last).parent) if last else "",
-                                              "Client DLL (*.dll);;All files (*.*)")
+        dll, _ = QFileDialog.getOpenFileName(
+            self, tr("Choose a client .dll to inject"),
+            str(Path(last).parent) if last else "",
+            tr("Client DLL") + " (*.dll);;" + tr("All files") + " (*.*)")
         if dll:
             self.dll_input.setText(dll)
             self._save_setting("injector_dll_path", dll)
@@ -9543,14 +9930,15 @@ class MainWindow(QMainWindow):
         try:
             folder = dll_settings_dir(dll or None, create=True)
         except OSError as error:
-            self.error_box("DLL settings",
-                           f"Could not make the settings folder:\n{error}")
+            self.error_box(tr("DLL settings"),
+                           tr("Could not make the settings folder:\n{error}",
+                              error=error))
             return
         if folder is None:
             self.info_box(
-                "DLL settings",
-                "Play once first: client DLLs keep their settings in the "
-                "game's Wine prefix, which the first launch creates.")
+                tr("DLL settings"),
+                tr("Play once first: client DLLs keep their settings in the "
+                   "game's Wine prefix, which the first launch creates."))
             return
         self._open_folder(folder)
 
@@ -9560,11 +9948,13 @@ class MainWindow(QMainWindow):
         if is_url:
             self.dll_input.setPlaceholderText("https://example.com/client.dll")
         else:
-            self.dll_input.setPlaceholderText("Path to client.dll")
+            self.dll_input.setPlaceholderText(tr("Path to client.dll"))
 
     def _do_create_profile_shortcut(self):
-        name, ok = OreInputDialog.getText(self, "Create account profile",
-            "Profile name (each profile has its own Xbox login, prefix and worlds):",
+        name, ok = OreInputDialog.getText(
+            self, tr("New profile"),
+            tr("Profile name (each profile has its own Xbox sign-in, worlds "
+               "and settings):"),
             validate=self._profile_name_refusal)
         if not ok or not name:
             return
@@ -9574,12 +9964,14 @@ class MainWindow(QMainWindow):
             shortcut = write_profile_shortcut(name, profile_dir=profile)
             command = profile_launch_command(profile)
         except Exception as exc:
-            self.error_box("Account profile", str(exc))
+            self.error_box(tr("New profile"), str(exc))
             return
-        self.info_box("Account profile created",
-            f"Created:\n{profile}\n\nDesktop shortcut:\n{shortcut}\n\n"
-            "Add that shortcut as a non-Steam game for the matching Steam "
-            f"user.\n\nDirect command:\n{command}")
+        self.info_box(
+            tr("Profile created"),
+            tr("Created:\n{profile}\n\nDesktop shortcut:\n{shortcut}\n\n"
+               "Add that shortcut as a non-Steam game for the matching Steam "
+               "user.\n\nDirect command:\n{command}", profile=str(profile),
+               shortcut=str(shortcut), command=command))
 
     def _do_play_shortcut(self):
         try:
@@ -9588,14 +9980,18 @@ class MainWindow(QMainWindow):
             command = play_launch_command()
             pending = direct_launch_readiness()
         except Exception as exc:
-            self.error_box("Direct launch shortcut", str(exc))
+            self.error_box(tr("Direct launch shortcut"), str(exc))
             return
-        message = (f"Created:\n{shortcut}\n\nIt starts Minecraft straight away, with "
-                   "no launcher window. Add it to Steam with 'Add a Non-Steam Game'.\n\n"
-                   f"Direct command:\n{command}")
+        message = tr(
+            "Created:\n{shortcut}\n\nIt starts Minecraft straight away, with "
+            "no launcher window. Add it to Steam with “Add a Non-Steam "
+            "Game”.\n\nDirect command:\n{command}", shortcut=str(shortcut),
+            command=command)
         if pending:
-            message += "\n\nStill to do in the launcher:\n• " + "\n• ".join(pending)
-        self.info_box("Direct launch shortcut", message)
+            # bol.launch's own words, which the command line says too.
+            message += ("\n\n" + tr("Still to do in the launcher:") + "\n• "
+                        + "\n• ".join(pending))
+        self.info_box(tr("Direct launch shortcut"), message)
 
     # ------------------------------------------------------------ changelog page
     def _build_changelog(self) -> QWidget:
@@ -9703,12 +10099,13 @@ class MainWindow(QMainWindow):
 
     def _rename_profile_row(self, name, is_active):
         if is_active and (self.ui_state.get("launch_active") or self.ui_state.get("busy")):
-            self.warn_box("Rename Profile",
-                "Cannot rename the active profile while Minecraft or a task "
-                "is running in this window.")
+            self.warn_box(tr("Rename profile"),
+                tr("This window's profile cannot be renamed while Minecraft "
+                   "or a task is running in it."))
             return
         new_name, ok = OreInputDialog.getText(
-            self, "Rename Profile", f"New name for '{name}':",
+            self, tr("Rename profile"),
+            tr("New name for “{name}”:", name=name),
             validate=lambda text: self._profile_name_refusal(
                 text, renaming=name))
         if not ok or not new_name.strip() or new_name.strip() == name:
@@ -9721,21 +10118,22 @@ class MainWindow(QMainWindow):
                 return
             self.refresh_profiles()
         except Exception as exc:
-            self.error_box("Rename Profile", str(exc))
+            self.error_box(tr("Rename profile"), str(exc))
 
     def _delete_profile_row(self, name, is_active):
         if is_active:
-            self.warn_box("Delete Profile", "Cannot delete the currently active profile.")
+            self.warn_box(tr("Delete profile"),
+                          tr("This window's profile cannot be deleted."))
             return
-        if not self.question_box("Delete Profile",
-                f"Are you sure you want to delete profile '{name}'?\n\n"
-                "This will permanently remove its worlds, settings, and player data."):
+        if not self.question_box(tr("Delete profile"),
+                tr("Delete the profile “{name}”?\n\nIts worlds, settings and "
+                   "player data are removed for good.", name=name)):
             return
         try:
             delete_profile(name)
             self.refresh_profiles()
         except Exception as exc:
-            self.error_box("Delete Profile", str(exc))
+            self.error_box(tr("Delete profile"), str(exc))
 
     def load_changelogs(self, force=False):
         lab = self.ver_label.text() if _alive(getattr(self, "ver_label", None)) else ""
@@ -9834,10 +10232,10 @@ class MainWindow(QMainWindow):
         h2.release-title {{
             font-size: 17px;
             font-weight: 700;
-            color: {t.accent};
+            color: {t.accent_ink};
             margin: 0 0 2px 0;
         }}
-        h2.release-title a {{ color: {t.accent}; text-decoration: none; }}
+        h2.release-title a {{ color: {t.accent_ink}; text-decoration: none; }}
         div.release-date {{
             font-size: 11.5px;
             font-weight: 600;
@@ -9858,7 +10256,7 @@ class MainWindow(QMainWindow):
             border-left: 3px solid {t.accent};
             color: {t.sub}; background: {t.card2};
         }}
-        a {{ color: {t.accent}; }}
+        a {{ color: {t.accent_ink}; }}
         hr {{
             border: none; border-top: 1px solid {t.border};
             margin: 18px 0;
@@ -10145,8 +10543,10 @@ class MainWindow(QMainWindow):
             v, tr("Updates and data fixes"),
             tr("The launcher can look for its own updates and for a small signed data file: fixes for new Minecraft builds, replacement components and incident notices, without a new release."))
         row = QHBoxLayout()
-        row.addWidget(QLabel(tr("Check for updates:")))
+        check_label = QLabel(tr("Check for updates:"))
+        row.addWidget(check_label)
         self.network_mode_combo = SettingComboBox()
+        check_label.setBuddy(self.network_mode_combo)
         for key in netpolicy.MODES:
             self.network_mode_combo.addItem(tr(netpolicy.MODE_LABELS[key]), key)
             self.network_mode_combo.setItemData(
@@ -10167,8 +10567,10 @@ class MainWindow(QMainWindow):
         updates.addLayout(row)
 
         row = QHBoxLayout()
-        row.addWidget(QLabel(tr("Release channel:")))
+        channel_label = QLabel(tr("Release channel:"))
+        row.addWidget(channel_label)
         self.update_channel_combo = SettingComboBox()
+        channel_label.setBuddy(self.update_channel_combo)
         self.update_channel_combo.addItem(tr("Stable"), "stable")
         self.update_channel_combo.addItem(tr("Pre-release"), "prerelease")
         self.update_channel_combo.setCurrentIndex(
@@ -10269,7 +10671,7 @@ class MainWindow(QMainWindow):
         settings_snapshot = dict(self.settings)
 
         def _collect():
-            install_desc = describe_install()
+            install_desc = _describe_install()
             try:
                 state = feed.status()
             except Exception:
@@ -10284,15 +10686,16 @@ class MainWindow(QMainWindow):
             if not _alive(self) or not _alive(getattr(self, "network_status", None)):
                 return
             install_desc, state, proxy_state = result
-            lines = ["This install: " + install_desc]
+            lines = [tr("This install: {install}", install=install_desc)]
             if not state["in_service"]:
-                lines.append("Data file: not in service in this build.")
+                lines.append(tr("Data file: not in service in this build."))
             elif netpolicy.mode(self.settings) == "off":
-                lines.append("Data file: ignored (updates are off).")
+                lines.append(tr("Data file: ignored (updates are off)."))
             elif state["serial"]:
-                lines.append(f"Data file: {state['serial']}, signature valid.")
+                lines.append(tr("Data file: {serial}, signature valid.",
+                                serial=state["serial"]))
             else:
-                lines.append("Data file: none fetched yet.")
+                lines.append(tr("Data file: none fetched yet."))
             self.network_status.setText("\n".join(lines))
             proxy_label = getattr(self, "proxy_status", None)
             if _alive(proxy_label):
@@ -10307,10 +10710,11 @@ class MainWindow(QMainWindow):
         note = rollback.last_rollback()
         if note and _alive(self) and self.centralWidget() is not None:
             bar, row = self._banner(
-                f"The update to v{note.get('from')} did not start on this "
-                f"system, so v{note.get('to')} was put back. Please report "
-                "it.", self.theme.red)
-            row.addWidget(btn("OK", lambda: bar.setParent(None),
+                tr("The update to v{version} did not start on this system, "
+                   "so v{previous} was put back. Please report it.",
+                   version=note.get("from"), previous=note.get("to")),
+                self.theme.red)
+            row.addWidget(btn(tr("OK"), lambda: bar.setParent(None),
                               kind="flat", w=64, h=30))
 
     def _show_notices(self):
@@ -10339,10 +10743,10 @@ class MainWindow(QMainWindow):
             url = notice.get("url")
             if url:
                 row.addWidget(btn(
-                    "Open", lambda _=False, u=url: self.open_target(u),
+                    tr("Open"), lambda _=False, u=url: self.open_target(u),
                     kind="flat", w=64, h=30))
             row.addWidget(btn(
-                "Dismiss", lambda _=False, b=bar, k=key:
+                tr("Dismiss"), lambda _=False, b=bar, k=key:
                 self._dismiss_notice(b, k), kind="flat", w=80, h=30))
 
     def _dismiss_notice(self, bar, key):
@@ -10383,12 +10787,12 @@ class MainWindow(QMainWindow):
             self._show_notices()
             if mode == "ask" and not _alive(getattr(self, "_ask_bar", None)):
                 bar, row = self._banner(
-                    "Check for launcher updates and data fixes?")
+                    tr("Check for launcher updates and data fixes?"))
                 self._ask_bar = bar
-                row.addWidget(btn("Not now", lambda: bar.setParent(None),
+                row.addWidget(btn(tr("Not now"), lambda: bar.setParent(None),
                                   kind="flat", w=80, h=30))
                 row.addWidget(btn(
-                    "Check now",
+                    tr("Check now"),
                     lambda: (bar.setParent(None),
                              self.check_for_update_async(manual=True)),
                     kind="primary", w=112, h=30))
@@ -10466,7 +10870,7 @@ class MainWindow(QMainWindow):
         lab = QLabel(
             tr("Update available — v{version} (you have v{current})").format(
                 version=rel["version"], current=VERSION))
-        lab.setStyleSheet(f"color:{self.theme.green}; font-weight:700;")
+        lab.setStyleSheet(f"color:{self.theme.green_ink}; font-weight:700;")
         h.addWidget(lab)
         h.addStretch(1)
         h.addWidget(btn(tr("Later"), lambda: bar.setParent(None), kind="flat", w=72, h=30))
@@ -10475,7 +10879,8 @@ class MainWindow(QMainWindow):
 
     def _run_update(self, rel, banner):
         banner.setParent(None)
-        self.set_status(f"Updating to v{rel['version']}…")
+        self.set_status(tr("Updating to v{version}…",
+                           version=rel["version"]))
         self._show_bar_busy()
 
         w = Worker(self_update, rel)
@@ -10510,8 +10915,9 @@ class MainWindow(QMainWindow):
         _offer_pending_restart asks it then.
         """
         if not self.ui_state.get("launch_active"):
-            if not self.question_box("Update installed",
-                                     "Restart now to run the new version?"):
+            if not self.question_box(
+                    tr("Update installed"),
+                    tr("Restart now to run the new version?")):
                 return
             # PLAY can start while the question is open: a Store sign-in that
             # completes in the meantime resumes it by itself.
@@ -10599,7 +11005,8 @@ class MainWindow(QMainWindow):
         if page_key == "changelog":
             return getattr(self, "whats_new_btn", None)
         btns = getattr(self, "rail_edition_buttons", None) or {}
-        return btns.get(self._checked_edition_id()) or getattr(self, "rail_stable_btn", None)
+        return (btns.get(_rail_edition_id(self._checked_edition_id()))
+                or getattr(self, "rail_stable_btn", None))
 
     _HEADER_TAB_ORDER = (
         "home", "installations", "content", "mods", "profiles", "shortcuts"
@@ -10655,7 +11062,7 @@ class MainWindow(QMainWindow):
         if legend is None:
             return
         if self._nav_devices and self.nav is not None:
-            accent = self.theme.accent
+            accent = self.theme.accent_ink
             fg = self.theme.sub
             legend.setText("&nbsp;&nbsp;&nbsp;".join(
                 f'<b style="color:{accent};">{key}</b> '
@@ -10678,12 +11085,14 @@ class MainWindow(QMainWindow):
         if label is None:
             return
         if self.nav is None:
-            label.setText("Controller navigation is off.")
+            label.setText(tr("Controller navigation is off."))
         elif self._nav_devices:
-            label.setText("Ready — " + ", ".join(self._nav_devices))
+            label.setText(tr("Ready — {controllers}",
+                             controllers=", ".join(self._nav_devices)))
         else:
-            label.setText("Waiting for a controller. One plugged in now is "
-                          "picked up without restarting the launcher.")
+            label.setText(tr("Waiting for a controller. One plugged in now "
+                             "is picked up without restarting the "
+                             "launcher."))
 
     # ------------------------------------------------------------ message boxes
     def _box(self, icon, title, message) -> OreMessageBox:
@@ -10703,7 +11112,7 @@ class MainWindow(QMainWindow):
         if not report:
             box.exec()
             return
-        report_button = box.addButton("Report a problem…",
+        report_button = box.addButton(tr("Report a problem…"),
                                       QMessageBox.ActionRole)
         box.setDefaultButton(box.addButton(QMessageBox.Ok))
         box.exec()
@@ -10769,15 +11178,16 @@ def _gpu_incident_safety_instruction(status):
     can be acknowledged. Module-level so it, and the confirmation flow
     below, are importable/testable without a QApplication."""
     return (
-        "Continue only after repairing/updating the graphics driver and rebooting."
+        tr("Continue only after repairing/updating the graphics driver and "
+           "rebooting.")
         if status.previous_boot_fault else
-        "No fatal driver event was detected for this marker. Continue only "
-        "after checking why the previous session or machine stopped.")
+        tr("No fatal driver event was detected for this marker. Continue "
+           "only after checking why the previous session or machine "
+           "stopped."))
 
 
 def _offer_gpu_incident_acknowledgement(
-        window, status, prefix="",
-        title="Acknowledge previous GPU incident", then=None):
+        window, status, prefix="", title=None, then=None):
     """Confirm + acknowledge a GPU safety incident marker.
 
     `window` only needs question_box/info_box/error_box(title, message). The
@@ -10789,19 +11199,22 @@ def _offer_gpu_incident_acknowledgement(
     it was.
     """
     instruction = _gpu_incident_safety_instruction(status)
-    message = prefix + status.message + "\n\n" + instruction + " Acknowledge now?"
-    if not window.question_box(title, message):
+    message = (prefix + status.message + "\n\n" + instruction + " "
+               + tr("Acknowledge now?"))
+    if not window.question_box(
+            title or tr("Acknowledge previous GPU incident"), message):
         return False
     if acknowledge_gpu_crash():
         if then is not None:
             then()
             return True
         window.info_box(
-            "GPU safety",
-            "The previous-boot incident was acknowledged. "
-            "PLAY will still run all current graphics safety checks.")
+            tr("GPU safety"),
+            tr("The previous-boot incident was acknowledged. PLAY will "
+               "still run all current graphics safety checks."))
         return True
-    window.error_box("GPU safety", gpu_crash_acknowledgement_status().message)
+    window.error_box(tr("GPU safety"),
+                     gpu_crash_acknowledgement_status().message)
     return False
 
 
@@ -11036,6 +11449,19 @@ def _stall_watch_start(app):
     return watchdog
 
 
+def _finish_play_sessions():
+    """Wait for what the last play session still sends in the background:
+    the Xbox presence it takes down and its last achievements, each for no
+    longer than its own deadline (bol.presence, bol.gameevents).
+
+    Their atexit hooks wait for them too, but the GUI may leave with
+    os._exit, which runs none: the presence then stayed up on Xbox Live
+    and the last achievements were never sent. The way a stop signal ends
+    the process waits for them the same way.
+    """
+    supervision.finish_play_sessions()
+
+
 def gui():
     """Launch the PySide6 GUI."""
     from .deps import ensure_gui_deps
@@ -11088,6 +11514,8 @@ def gui():
     start_pending(window)
     rc = app.exec()
     claimed.close()
+    # Before the exit below, which may be os._exit and skip atexit.
+    _finish_play_sessions()
     # Gracefully stop & wait briefly for any parked background QThreads (e.g.
     # ImageLoader or artwork decode) before Python finalizes module globals.
     # If a blocking network QThread (urllib/Windows Update) is still mid-socket
@@ -11117,5 +11545,10 @@ def gui():
                 sys.stderr.flush()
             except Exception:
                 pass
+            # What bol.__main__ does at exit, which os._exit skips: the
+            # update this window installed and was not restarted for. The
+            # last thing before leaving, as nothing may be read out of the
+            # old .pyz once it is replaced.
+            install_waiting()
             os._exit(int(rc or 0))
         _ORPHAN_WORKERS.clear()

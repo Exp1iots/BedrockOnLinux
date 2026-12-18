@@ -69,6 +69,7 @@ from .games import (
     is_bedrock,
     mc_version_str,
     selected_edition,
+    unreal_game,
     uses_gameinput,
     uses_xbox_live,
 )
@@ -91,6 +92,7 @@ from .gpu_safety import (
     disarm_gpu_launch,
     in_gamescope_session,
     mark_gpu_wrapper_returned,
+    record_gpu_stop_request,
     require_safe_graphics_session,
     retire_idle_current_boot_marker,
 )
@@ -1383,6 +1385,23 @@ def _collect_crash_record(session_started):
              f"({type(exc).__name__}).")
 
 
+def _record_stop_request(token):
+    """Note in the GPU marker that the system asked the launcher to stop.
+
+    Should the game outlive the stop grace, or the shutdown end the
+    launcher before its teardown, the marker stays: this is what tells the
+    next boot that a shutdown ended the session, not a freeze, so PLAY
+    clears it by itself (gpu_safety.settle_previous_boot_markers).
+    """
+    if not token:
+        return
+    try:
+        record_gpu_stop_request(token)
+    except Exception as marker_error:
+        warn("Recording the stop request in the GPU safety marker failed "
+             "(%s)." % type(marker_error).__name__)
+
+
 def _prefix_stably_idle_after_wrapper(timeout=10.0, interval=0.1,
                                       confirmations=3, prefix=None):
     """Confirm UMU did not detach a live Wine child when its wrapper returned."""
@@ -1720,6 +1739,7 @@ def _launch_uwp(lock_fds, edition_entry, gd, exe, on_started=None,
                 if waited is not None:
                     if not stop_announced:
                         stop_announced = True
+                        _record_stop_request(gpu_marker_token)
                         warn("The launcher was asked to stop while Minecraft "
                              "runs. Waiting up to "
                              f"{supervision.STOP_GRACE_S} s for the game to "
@@ -1728,8 +1748,10 @@ def _launch_uwp(lock_fds, edition_entry, gd, exe, on_started=None,
                     if waited >= supervision.STOP_GRACE_S:
                         warn("Minecraft did not close within "
                              f"{supervision.STOP_GRACE_S} s of the stop "
-                             "request. Its GPU safety record stays, as for "
-                             "any session that did not return.")
+                             "request. Its GPU safety record stays, noted "
+                             "as ended by that request, so the next PLAY "
+                             "clears it once no graphics-driver fault "
+                             "shows.")
                         break
                     continue
                 if not announced and time.time() - started > 8:
@@ -1805,6 +1827,16 @@ def _launch_once(lock_fds=(), on_started=None, notices=None, editor=False,
     if editor and not bedrock:
         die(f"Bedrock Editor is part of Minecraft for Windows, not of "
             f"{title}.")
+    # Minecraft Dungeons II's package names Unreal's bootstrap, which cannot
+    # start a game the Store keeps encrypted (#501): the game is started the
+    # way the bootstrap would have started it.
+    boot_args = []
+    unreal = unreal_game(gd, game_exe)
+    if unreal:
+        bootstrap = game_exe.name
+        game_exe, boot_args = unreal
+        info(f"Starting {game_exe.name} itself: Unreal's {bootstrap} cannot "
+             "start it while the Microsoft Store keeps it encrypted.")
     if not proton_path():
         die("GDK-Proton missing — run Install / Update.")
     # Other profiles may be playing (bol.prefix.SessionLocks). The engine
@@ -2108,7 +2140,7 @@ def _launch_once(lock_fds=(), on_started=None, notices=None, editor=False,
         elif wl:
             warn("Wayland session without X DISPLAY — install XWayland (or "
                  "choose Wayland in Settings ▸ Advanced ▸ Game window).")
-    game_args = [EDITOR_URI] if editor else []
+    game_args = boot_args + ([EDITOR_URI] if editor else [])
     if editor:
         info("Opening Bedrock Editor instead of the game.")
     if encrypted_exe:
@@ -2330,6 +2362,7 @@ def _launch_once(lock_fds=(), on_started=None, notices=None, editor=False,
                     # marker can be cleared below.
                     if not stop_announced:
                         stop_announced = True
+                        _record_stop_request(gpu_marker_token)
                         warn("The launcher was asked to stop while Minecraft "
                              "runs. Waiting up to "
                              f"{supervision.STOP_GRACE_S} s for the game to "
@@ -2338,8 +2371,10 @@ def _launch_once(lock_fds=(), on_started=None, notices=None, editor=False,
                     if waited >= supervision.STOP_GRACE_S:
                         warn("Minecraft did not close within "
                              f"{supervision.STOP_GRACE_S} s of the stop "
-                             "request. Its GPU safety record stays, as for "
-                             "any session that did not return.")
+                             "request. Its GPU safety record stays, noted "
+                             "as ended by that request, so the next PLAY "
+                             "clears it once no graphics-driver fault "
+                             "shows.")
                         break
                     continue
                 if tag_game_window is not None and tag_game_window():
@@ -2354,16 +2389,20 @@ def _launch_once(lock_fds=(), on_started=None, notices=None, editor=False,
         # First: the teardown below can take a while, and nobody should be
         # left showing as in-game through it. When the launcher was asked to
         # stop, it has a shutdown's time budget and the network may already
-        # be down: neither waits, and the record that matters is the GPU
-        # marker below. Both are daemon threads.
+        # be down: nothing waits here, and the record that matters is the
+        # GPU marker below. All of them are daemon threads.
         if stopping:
             presence.stop(timeout=0)
-            xbl.stop(timeout=0)
-            gameevents.stop_session(game_events, timeout=0)
         else:
             presence.stop()
-            xbl.stop()
-            gameevents.stop_session(game_events)
+        # "inactive" and the last game events go out while the rest tears
+        # down: a slow Xbox Live held the launcher's window back for 5 s
+        # each. A launcher that leaves first waits for them, each until its
+        # own deadline: at its exit, or once a stop signal it held is
+        # delivered (bol.supervision). Stopped with timeout=0, they were
+        # cut off with the process at a shutdown.
+        xbl.stop(background=True)
+        gameevents.stop_session(game_events, background=True)
         prefix_idle = None
         if game_returned and gpu_marker_token:
             try:
