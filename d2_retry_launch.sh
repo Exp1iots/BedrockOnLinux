@@ -28,7 +28,7 @@ for i in $(seq 1 "${D2_ATTEMPTS:-6}"); do
   sleep 3
   D2_VC=1 D2_IMM_CALL=1 D2_FIX_TEB=1 D2_NODIAG=1 D2_NOWATCH=1 \
   D2_LPCEMU=1 D2_LPCEMU_LOG=/tmp/lpcemu.log LD_PRELOAD="$HOME/.local/share/bedrock-on-linux/proton/GDK-Proton-xuser/files/lib/lpcemu.so" WINEDEBUG="${D2_WINEDEBUG:-fixme+err}" \
-    python3 d2_combo.py > "$PREFIX$i.log" 2>&1 &
+    python3 d2_combo.py > >(tee "$PREFIX$i.log") 2>&1 &
   LAUNCHER=$!
   # wait for the patch to land, up to 75s; ptr=0 can arrive late
   state=""

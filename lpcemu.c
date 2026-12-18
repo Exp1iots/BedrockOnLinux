@@ -322,6 +322,7 @@ static int mem_peek(u64 addr, void *buf, size_t len)
     return n == (ssize_t)len;
 }
 static u64 hook_orig_by_ssn(u32 ssn);   /* defined with the hook table */
+static void try_early_console(void);    /* defined with the console hooks */
 
 /* positional forward: reproduces the caller's rcx/rdx/r8/r9 (+2 stack
  * args) into the original wine handler at that slot */
@@ -798,6 +799,14 @@ static NTSTATUS emu_NtSecureConnectPort(HANDLE *handle, UNICODE_STRING *name, vo
 /* NtRequestWaitReplyPort(HANDLE, LPC_MESSAGE *in, LPC_MESSAGE *out) */
 static NTSTATUS emu_NtRequestWaitReplyPort(HANDLE h, PORT_MSG *in, PORT_MSG *out)
 {
+    /* runs on a game thread during the driver-handshake phase, which the
+     * task list orders BEFORE the CRT console-init task: allocate the
+     * process console here so \??\CONOUT$ resolves when the CRT opens it
+     * (kernel32 special-cases CONOUT$ inside CreateFileW - no NT open
+     * reaches the syscall hooks - runs 142/143: console-less CRT spin). */
+    /* runs 146/147: AllocConsole from a wrapper/dispatch context is
+     * lethal (derail storm).  The dispatch trampoline — ntdll-origin
+     * dispatches only, gated on the arm flag — owns console creation. */
     HENTRY *e = ht_get(h);
     if (!e)
         return fwd4(0x022, (u64)h, (u64)in, (u64)out, 0);  /* wine: ZwResetEvent */
@@ -1051,61 +1060,93 @@ static int call_pe_noarg(void *fn)
 
 static volatile int g_console_alloc = -1;   /* -1 untried, 0 failed, 1 ok */
 static volatile int g_in_console_alloc;
+static volatile int g_console_open_logged;  /* one-shot: a console-name
+                             * open reached the file wrappers (run 147) */
+
+/* One-shot AllocConsole on a game thread (valid TEB).  kernel32's
+ * CreateFileW resolves CONIN$/CONOUT$ inside its own console helper and
+ * never issues an NT open, so the NtCreateFile hook alone cannot supply
+ * the console the game's CRT demands at startup. */
+static void try_early_console(void)
+{
+    if (getenv("D2_NOCONSOLE")) return;
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&g_console_alloc, &expected, -2, 0,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        return;                              /* tried / in progress */
+    g_in_console_alloc = 1;
+    void *fn = pe_export("kernel32.dll", "AllocConsole", 0);
+    int ok = fn ? call_pe_noarg(fn) : 0;
+    g_in_console_alloc = 0;
+    /* fn==0: kernel32 not resolvable yet — go back to -1 so a later
+     * dispatch retries; ok==0 with a resolved fn means AllocConsole
+     * refused (already has a console etc.) — permanent, stop retrying. */
+    g_console_alloc = ok ? 1 : (fn ? 0 : -1);
+    LOGF("console: early kernel32!AllocConsole=%p -> %d", fn, ok);
+}
+
+/* Detects a CONIN$/CONOUT$ open reaching the NtCreateFile/NtOpenFile
+ * wrappers.  Run 147: alloc- or band-aid actions from this context are
+ * lethal (re-entrant syscall context — derail storm, process death), so
+ * this now only LOGS the first such open and returns 0 (the open passes
+ * through unchanged and fails naturally; the dispatch trampoline owns
+ * console creation).  Name logic shared by both hooks. */
+static int console_name_fix(OBJECT_ATTRIBUTES *attr)
+{
+    if (!attr || !attr->ObjectName || attr->ObjectName->Length < 12) return 0;
+    u16 *b = (u16 *)attr->ObjectName->Buffer;
+    int n = attr->ObjectName->Length / 2;
+    u16 *t = b + n - 7;
+    int is_out = n >= 7 && (t[0] | 0x20) == 'c' && (t[1] | 0x20) == 'o' &&
+                 (t[2] | 0x20) == 'n' && (t[3] | 0x20) == 'o' &&
+                 (t[4] | 0x20) == 'u' && (t[5] | 0x20) == 't' && t[6] == '$';
+    int is_in = 0;
+    if (!is_out && n >= 6) {
+        u16 *c = b + n - 6;
+        is_in = (c[0] | 0x20) == 'c' && (c[1] | 0x20) == 'o' &&
+                (c[2] | 0x20) == 'n' && (c[3] | 0x20) == 'i' &&
+                (c[4] | 0x20) == 'n' && c[5] == '$';
+    }
+    if (!is_out && !is_in) return 0;
+    /* Run 147: calling AllocConsole from INSIDE the NtCreateFile wrapper
+     * (re-entrant syscall context) killed the process with the same
+     * derail storm as run 146's gate-context call.  The trampoline
+     * (ntdll-origin dispatches only) owns console creation now.  Here we
+     * only LOG the mystery open once — in run 145 no console-name open
+     * ever reached these wrappers — and pass it through untouched; it
+     * fails naturally and the CRT's retry loop tries again until the
+     * trampoline's AllocConsole lands. */
+    if (!g_console_open_logged) {
+        g_console_open_logged = 1;
+        LOGF("console-name open reached wrapper (is_out=%d n=%d) caller=%llx "
+             "— no action, trampoline owns console alloc",
+             is_out, n, (unsigned long long)(uintptr_t)__builtin_return_address(1));
+    }
+    return 0;
+}
 
 static NTSTATUS wrap_NtCreateFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *attr, void *iosb, void *alloc, u32 fa, u32 sh, u32 disp, u32 opt, void *ea, u32 ealen)
 {
     /* CONOUT$/CONIN$: the game's CRT opens \??\CONOUT$ (console output)
      * and dies when it fails.  Wine resolves those names only for
      * processes that OWN a console (the symlinks are added to the owning
-     * process's \??; runs 99-113).  On the first console-name open, give
-     * the process its own console via kernel32!AllocConsole (this hook
-     * runs on the game's thread, TEB valid), then let the open resolve
-     * the REAL console.  If AllocConsole fails, fall back to rewriting
-     * the name tail to NUL (run 113 got the open to succeed but the
-     * follow-up console ioctl FILE_DELETED killed it, so NUL is a
-     * band-aid only). */
+     * process's \??; runs 99-113).  The early AllocConsole (LPC-wrapper
+     * trigger) should have run by now; if the first console-name open
+     * still arrives without one, allocate here on the game's thread. */
     if (attr && attr->ObjectName && attr->ObjectName->Length >= 12 &&
-        !g_in_console_alloc) {
-        u16 *b = (u16 *)attr->ObjectName->Buffer;
-        int n = attr->ObjectName->Length / 2;
-        u16 *t = b + n - 7;
-        int is_out = n >= 7 && (t[0] | 0x20) == 'c' && (t[1] | 0x20) == 'o' &&
-                     (t[2] | 0x20) == 'n' && (t[3] | 0x20) == 'o' &&
-                     (t[4] | 0x20) == 'u' && (t[5] | 0x20) == 't' && t[6] == '$';
-        int is_in = 0;
-        if (!is_out && n >= 6) {
-            u16 *c = b + n - 6;
-            is_in = (c[0] | 0x20) == 'c' && (c[1] | 0x20) == 'o' &&
-                    (c[2] | 0x20) == 'n' && (c[3] | 0x20) == 'i' &&
-                    (c[4] | 0x20) == 'n' && c[5] == '$';
-        }
-        if (is_out || is_in) {
-            if (g_console_alloc == -1) {
-                g_in_console_alloc = 1;
-                void *fn = pe_export("kernel32.dll", "AllocConsole", 0);
-                int ok = fn ? call_pe_noarg(fn) : 0;
-                g_in_console_alloc = 0;
-                g_console_alloc = ok ? 1 : 0;
-                LOGF("console: kernel32!AllocConsole=%p -> %d", fn, ok);
-            }
-            if (g_console_alloc != 1) {
-                /* fallback: replace the CONOUT$ tail with NUL in place */
-                if (is_out) {
-                    t[0] = 'N'; t[1] = 'U'; t[2] = 'L';
-                    attr->ObjectName->Length = (u16)((n - 4) * 2);
-                    LOGF("NtCreateFile: CONOUT$ -> NUL redirect (am=%x)", am);
-                } else {
-                    t[0] = 'N'; t[1] = 'U'; t[2] = 'L';
-                    attr->ObjectName->Length = (u16)((n - 3) * 2);
-                    LOGF("NtCreateFile: CONIN$ -> NUL redirect (am=%x)", am);
-                }
-            }
-            /* success: pass the original name through - the process now
-             * owns a console and \??\CONOUT$ resolves to the real device */
-        }
-    }
+        !g_in_console_alloc)
+        console_name_fix(attr);
     NTSTATUS st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, void *, u32, u32, u32, u32, void *, u32))
                    hook_orig_by_ssn(0x55))(h, am, attr, iosb, alloc, fa, sh, disp, opt, ea, ealen);
+    return st;
+}
+static NTSTATUS wrap_NtOpenFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *attr, void *iosb, u32 sh, u32 opt)
+{
+    if (attr && attr->ObjectName && attr->ObjectName->Length >= 12 &&
+        !g_in_console_alloc)
+        console_name_fix(attr);
+    NTSTATUS st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, u32, u32))
+                   hook_orig_by_ssn(0x33))(h, am, attr, iosb, sh, opt);
     return st;
 }
 static NTSTATUS wrap_NtAllocateVirtualMemory(HANDLE proc, void **base, u64 zero_bits, u64 *size, u32 type, u32 prot)
@@ -1418,9 +1459,26 @@ static int engine_slot_write(u64 val)
 #define TDT_ZERO     0xe000  /* 8KB zero region: the SPINOK bt reads here for
                               * indexes >= 512 (bit offset is unbounded in bt
                               * [abs],r11d and used to run into TDT slots) */
+/* console-arm trampoline (session 30): the game's CRT console task spins
+ * forever in CreateFileW(L"\\.\CONOUT$") because the detached game process
+ * owns no console, and kernel32 resolves CONIN$/CONOUT$ inside its own
+ * console helper (string-compare branch) so no NtCreateFile/NtOpenFile ever
+ * reaches our hooks.  The trampoline sits IN FRONT of the dispatch path:
+ * every [0x7ffe1000] entry first runs it; while the hook thread has armed
+ * the flag (game process only, after hook_all() — kernel32 mapped, game
+ * CRT not yet run) it calls try_early_console() once (AllocConsole), then
+ * jmps to TDT_CODE with rsp, every GPR and rflags byte-identical.
+ * Layout in the 0xd88-0xfff gap after the DLCODE logger: code 0xf00-0xf55,
+ * enable flag byte 0xf80, original-dispatch qword 0xf88 (= pg+TDT_CODE). */
+#define TDT_CONS      0xf00
+#define TDT_CONS_FLAG 0xf80
+#define TDT_CONS_ORIG 0xf88
 static volatile int g_thunk_installed;
 static volatile int g_remap_built;   /* true {index -> wine SSN} table in place */
 static volatile int g_gp_nop_done;   /* builder GP1/GP2 stores NOPed */
+static volatile int g_cons_arm;      /* hook thread wants the console
+                                      * trampoline flag set once the engine
+                                      * page exists (game process only) */
 
 static int install_dispatcher_thunk(u8 *pg)
 {
@@ -1789,11 +1847,116 @@ static int install_dispatcher_thunk(u8 *pg)
                  v3call[0], v3call[1], v3call[2]);
         }
     }
-    int rv = slot_write(TDT_SLOT, (u64)(pg + TDT_CODE));
+    /* console-arm trampoline at TDT_CONS (see the define for why): saves
+     * rflags + all 15 GPRs, aligns rsp for the C call (works for either
+     * entry alignment — wine stubs call the slot so entry is 16-aligned,
+     * but this must not depend on that), runs try_early_console() only
+     * when BOTH the hook-thread flag is armed AND the dispatch came from
+     * an ntdll syscall stub (return address within [TDT_NLO,TDT_NHI)) —
+     * runs 146/147: calling AllocConsole from a game gate dispatch (V3
+     * tail parked) or from inside the NtCreateFile wrapper is lethal
+     * (derail storm, process death); ntdll-origin dispatches are clean
+     * wine syscall contexts.  Then restores everything and jmps to
+     * TDT_CODE.  The ret addr sits at [rbp+0x80] (= entry [rsp], pushed
+     * by the stub's call) once the 16 pushes are done. */
+    {
+        u64 cfn = (u64)(uintptr_t)try_early_console;
+        u8 *c = pg + TDT_CONS;
+        int o = 0;
+        c[o++] = 0x9C;                               /* pushfq */
+        c[o++] = 0x50; c[o++] = 0x51; c[o++] = 0x52; /* rax rcx rdx */
+        c[o++] = 0x56; c[o++] = 0x57;                /* rsi rdi */
+        c[o++] = 0x41; c[o++] = 0x50;                /* r8  */
+        c[o++] = 0x41; c[o++] = 0x51;                /* r9  */
+        c[o++] = 0x41; c[o++] = 0x52;                /* r10 */
+        c[o++] = 0x41; c[o++] = 0x53;                /* r11 */
+        c[o++] = 0x53;                               /* rbx */
+        c[o++] = 0x55;                               /* rbp */
+        c[o++] = 0x41; c[o++] = 0x54;                /* r12 */
+        c[o++] = 0x41; c[o++] = 0x55;                /* r13 */
+        c[o++] = 0x41; c[o++] = 0x56;                /* r14 */
+        c[o++] = 0x41; c[o++] = 0x57;                /* r15 */
+        c[o++] = 0x48; c[o++] = 0x89; c[o++] = 0xE5; /* mov %rsp,%rbp */
+        c[o++] = 0x48; c[o++] = 0x83; c[o++] = 0xE4; c[o++] = 0xF0;
+                                                     /* and $-16,%rsp */
+        c[o++] = 0x48; c[o++] = 0x8B; c[o++] = 0x85; c[o++] = 0x80;
+        c[o++] = 0x00; c[o++] = 0x00; c[o++] = 0x00;
+                                                     /* mov 0x80(%rbp),%rax */
+        {
+            int o_i = o;                             /* cmp rax,[rip+d32] */
+            c[o++] = 0x48; c[o++] = 0x3B; c[o++] = 0x05;
+            u32 d = (u32)(TDT_NLO - (TDT_CONS + o_i + 7));
+            memcpy(c + o, &d, 4); o += 4;
+        }
+        {
+            int o_j = o;
+            c[o++] = 0x72; c[o++] = 0;               /* jb skip */
+            {
+                int o_i = o;                         /* cmp rax,[rip+d32] */
+                c[o++] = 0x48; c[o++] = 0x3B; c[o++] = 0x05;
+                u32 d = (u32)(TDT_NHI - (TDT_CONS + o_i + 7));
+                memcpy(c + o, &d, 4); o += 4;
+            }
+            c[o++] = 0x73; c[o++] = 0;               /* jae skip */
+            {
+                int o_i = o;                         /* cmpb $0,[rip+d32] */
+                c[o++] = 0x80; c[o++] = 0x3D;
+                u32 d = (u32)(TDT_CONS_FLAG - (TDT_CONS + o_i + 7));
+                memcpy(c + o, &d, 4); o += 4;
+            }
+            c[o++] = 0x00;                           /* cmpb imm8 */
+            c[o++] = 0x74; c[o++] = 0;               /* je skip (run 148: 75
+                                                     * was INVERTED — the call
+                                                     * fired on every armed=0
+                                                     * ntdll-origin dispatch,
+                                                     * premature AllocConsole
+                                                     * inside kernelbase init) */
+            c[o++] = 0x48; c[o++] = 0xB8;            /* movabs $fn,%rax */
+            memcpy(c + o, &cfn, 8); o += 8;
+            c[o++] = 0xFF; c[o++] = 0xD0;            /* call *%rax */
+            /* skip: patch all three rel8s (skip = current o):
+             * jb   rel8 at o_j+1  (rip-after o_j+2)
+             * jae  rel8 at o_j+10 (rip-after o_j+11)
+             * jne  rel8 at o_j+19 (rip-after o_j+20) */
+            c[o_j + 1]  = (u8)(o - (o_j + 2));
+            c[o_j + 10] = (u8)(o - (o_j + 11));
+            c[o_j + 19] = (u8)(o - (o_j + 20));
+        }
+        c[o++] = 0x48; c[o++] = 0x89; c[o++] = 0xEC; /* mov %rbp,%rsp */
+        c[o++] = 0x41; c[o++] = 0x5F;                /* pop r15 */
+        c[o++] = 0x41; c[o++] = 0x5E;                /* pop r14 */
+        c[o++] = 0x41; c[o++] = 0x5D;                /* pop r13 */
+        c[o++] = 0x41; c[o++] = 0x5C;                /* pop r12 */
+        c[o++] = 0x5D;                               /* pop rbp */
+        c[o++] = 0x5B;                               /* pop rbx */
+        c[o++] = 0x41; c[o++] = 0x5B;                /* pop r11 */
+        c[o++] = 0x41; c[o++] = 0x5A;                /* pop r10 */
+        c[o++] = 0x41; c[o++] = 0x59;                /* pop r9 */
+        c[o++] = 0x41; c[o++] = 0x58;                /* pop r8 */
+        c[o++] = 0x5F;                               /* pop rdi */
+        c[o++] = 0x5E;                               /* pop rsi */
+        c[o++] = 0x5A;                               /* pop rdx */
+        c[o++] = 0x59;                               /* pop rcx */
+        c[o++] = 0x58;                               /* pop rax */
+        c[o++] = 0x9D;                               /* popfq (9C is PUSHFQ —
+                                                     * run 148: pushing flags
+                                                     * again left rsp off by 8
+                                                     * at the final jmp) */
+        {
+            int o_i = o;                             /* jmp *[rip+d32] */
+            c[o++] = 0xFF; c[o++] = 0x25;
+            u32 d = (u32)(TDT_CONS_ORIG - (TDT_CONS + o_i + 6));
+            memcpy(c + o, &d, 4); o += 4;
+        }
+        *(u64 *)(pg + TDT_CONS_ORIG) = (u64)(pg + TDT_CODE);
+        LOGF("dthunk: console trampoline at +%x len=%d flag@+%x orig=%lx fn=%lx",
+             TDT_CONS, o, TDT_CONS_FLAG, (u64)(pg + TDT_CODE), cfn);
+    }
+    int rv = slot_write(TDT_SLOT, (u64)(pg + TDT_CONS));
     u64 back = 0;
     mem_peek(TDT_SLOT, &back, 8);
     LOGF("dthunk: orig=%lx ntdll=[%lx,%lx) win32u=[%lx,%lx) slot -> %lx (rv=%d back=%lx)",
-         orig, nlo, nhi, wlo, whi, (u64)(pg + TDT_CODE), rv, back);
+         orig, nlo, nhi, wlo, whi, (u64)(pg + TDT_CONS), rv, back);
     return rv;
 }
 
@@ -3177,6 +3340,122 @@ static void *gate_preinstall_thread(void *arg)
                     g_thunk_installed = 1;
             }
         }
+        /* deferred console-trampoline arm (game process only: the hook
+         * thread set g_cons_arm on its game path; this loop only reaches
+         * here where the game's GATE_PTR globals are readable).  Arm the
+         * flag only once the CRT console task is spinning — state var
+         * [0x14b3187c8] == 1 — and the game has pushed real dispatch
+         * volume through the gate (OKCNT >= 100), i.e. all DLL init is
+         * long done (run 146: arming during loader init kills the
+         * process).  The spin then feeds NtClose dispatches through
+         * [0x7ffe1000], the next of which runs try_early_console(). */
+        if (g_cons_arm && engine_page && g_game_image) {
+            u32 cst = 0;
+            u64 dlseq = *(volatile u64 *)(engine_page + TDT_DLSEQ);
+            static int arm_beat;
+            int want_log = ((arm_beat++) % 40) == 0;
+            if (mem_peek(0x14b3187c8ULL, &cst, 4) && cst == 1 &&
+                dlseq >= 1000) {
+                *(volatile u8 *)(engine_page + TDT_CONS_FLAG) = 1;
+                g_cons_arm = 0;
+                LOGF("gate-preinstall: console trampoline ARMED at %lx+%x "
+                     "(state=1 dlseq=%llu)", engine_page, TDT_CONS_FLAG,
+                     (unsigned long long)dlseq);
+                /* Run 150 RE: the console task (state machine at
+                 * 0x14807211c, retried via the 0x148072290 wrapper) sets
+                 * state=1 then runs _initterm_e(0x14828c730..0x14828c758)
+                 * — the failing initializer is init4 at 0x1413211a0 (the
+                 * CRT conio/stdio init: it calls
+                 * api-ms-win-crt-conio!... via IAT 0x1482279c8 -> the
+                 * game's ucrtbase, whose console setup fails because no
+                 * console exists yet).  On failure the state machine
+                 * returns 0xff WITHOUT resetting the state var, and the
+                 * retry loop takes the state==1 path (fastfail report at
+                 * 0x14807238c — pure user-mode in headless wine) forever:
+                 * no dispatches ever again, so the armed trampoline
+                 * starves.  Fix: patch the fail gate — the `je +0xa` at
+                 * 0x148072179 after `test eax,eax` (0x148072177) — into an
+                 * unconditional jmp, so the machine continues to the
+                 * C-initializer _initterm and sets state=2; then reset the
+                 * state var to 0 so the create path re-runs with the gate
+                 * patched.  The armed trampoline still allocates the real
+                 * console at the first dispatch after the loop unblocks. */
+                {
+                    u64 q = 0;
+                    /* the je opcode sits at 0x148072179 = byte1 of the
+                     * qword at 0x148072178 (byte0 = the `c0` of the
+                     * `85 c0` test) — run 151: checked byte0, no patch */
+                    if (mem_peek(0x148072178ULL, &q, 8) &&
+                        ((q >> 8) & 0xff) == 0x74) {
+                        u64 patched = (q & ~0xff00ULL) | 0xEB00;
+                        int rv = slot_write(0x148072178ULL, patched);
+                        u64 back = 0;
+                        int bok = mem_peek(0x148072178ULL, &back, 8);
+                        LOGF("console-task: fail-gate patch @148072179 "
+                             "74->EB rv=%d back=%llx (want low16=eb0a)",
+                             rv, (unsigned long long)back);
+                        if (rv == 0 && bok &&
+                            ((back >> 8) & 0xff) == 0xEB) {
+                            u64 st = 0;
+                            int srv = slot_write(0x14b3187c8ULL, 0);
+                            LOGF("console-task: state var reset to 0 "
+                                 "rv=%d (create path re-runs)", srv);
+                        }
+                    } else {
+                        LOGF("console-task: fail-gate byte not 0x74 "
+                             "(q=%llx) — no patch",
+                             (unsigned long long)q);
+                    }
+                }
+                /* Run 149: the CONOUT$ spin makes NO slot dispatches —
+                 * dlseq froze at the arm point (2224) and never moved in
+                 * 60s, so the armed trampoline starves.  Fire it from
+                 * here: one wine syscall (NtDelayExecution) from THIS
+                 * thread — its ntdll stub calls [0x7ffe1000], the
+                 * trampoline sees an ntdll-origin dispatch with the flag
+                 * armed and runs try_early_console on this thread.
+                 * Only with a valid wine TEB (wine interposes
+                 * pthread_create and gives every thread a TEB — verify
+                 * gs:0x30 self-pointer via /proc/self/mem, EFAULT-safe,
+                 * before any gs-relative access). */
+                {
+                    unsigned long gsbase = 0;
+                    long rc = syscall(158 /*SYS_arch_prctl*/,
+                                      0x1004 /*ARCH_GET_GS*/, &gsbase);
+                    int teb_ok = 0;
+                    if (rc == 0 && gsbase) {
+                        int mfd = open("/proc/self/mem", O_RDONLY);
+                        if (mfd >= 0) {
+                            void *self = 0;
+                            ssize_t nr = pread(mfd, &self, 8,
+                                               (off_t)(gsbase + 0x30));
+                            close(mfd);
+                            teb_ok = (nr == 8 && self == (void *)gsbase);
+                        }
+                    }
+                    if (teb_ok) {
+                        int (*ntde)(int, void *) = (int (*)(int, void *))
+                            pe_export("ntdll.dll", "NtDelayExecution", 0);
+                        if (ntde) {
+                            long long z = 0;
+                            int src = ntde(0, &z);
+                            LOGF("console: hook-thread stub fire "
+                                 "NtDelayExecution -> %x", src);
+                        } else {
+                            LOGF("console: hook-thread fire: ntdll!"
+                                 "NtDelayExecution not found");
+                        }
+                    } else {
+                        LOGF("console: hook-thread fire skipped: "
+                             "rc=%ld gs=%lx teb_ok=%d", rc, gsbase, teb_ok);
+                    }
+                }
+            } else if (want_log) {
+                LOGF("gate-preinstall: arm pending state=%u dlseq=%llu "
+                     "(need state=1 dlseq>=1000)", cst,
+                     (unsigned long long)dlseq);
+            }
+        }
         /* gate_ptr pre-install: the game's init allocates its gate page
          * THROUGH the gate dispatch (0x80b19d8 -> copy1 tail -> jmp
          * [gate_ptr]), which NULL-derefs until the init completes — the
@@ -3688,6 +3967,7 @@ static struct syscall_entry g_hooks[] = {
     { "NtSetInformationProcess",      0x01c, wrap_NtSetInformationProcess, 0, 0 },
     { "NtOpenSection",                0x037, wrap_NtOpenSection, 0, 0 },
     { "NtCreateFile",                 0x055, wrap_NtCreateFile, 0, 1 },
+    { "NtOpenFile",                   0x033, wrap_NtOpenFile, 0, 1 },
     { "NtAllocateVirtualMemory",      0x018, wrap_NtAllocateVirtualMemory, 0, 0 },
     { "NtFreeVirtualMemory",          0x01e, wrap_NtFreeVirtualMemory, 0, 0 },
     { "NtProtectVirtualMemory",       0x050, wrap_NtProtectVirtualMemory, 0, 0 },
@@ -4184,6 +4464,18 @@ static void *hook_thread(void *arg)
      * starts the fake client */
     g_hooks[10].emu = emu_NtCreatePort_hooked; /* index of NtCreatePort */
     hook_all();
+    /* request the console-trampoline arm — do NOT arm here.  Run 146: the
+     * flag set at "maps ready" fired AllocConsole ~34ms later, still
+     * inside loader init; kernelbase's DLL_PROCESS_ATTACH then failed to
+     * allocate its global handle table (status c000001c, err:heap:
+     * init_global_data) and the process died in a c0000025 raise loop.
+     * The gate-preinstall loop arms only once the game's CRT console
+     * task is actually spinning on CreateFileW(CONOUT$) (state var
+     * [0x14b3187c8] == 1): every DLL is fully attached by then and the
+     * spin keeps dispatching NtClose through [0x7ffe1000]. */
+    g_cons_arm = 1;
+    LOGF("hook-thread: console trampoline arm REQUESTED (waits for "
+         "console-task state==1)");
     /* pre-install the VEH syscall gate page (see gate_preinstall_thread) */
     {
         pthread_t gt;
