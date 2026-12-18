@@ -154,6 +154,21 @@ wine's ntdll (not lpcemu) is what faults reading it.
   /tmp/d2_lpcemu_offset_{163..166}.txt.  wine +seh,+server trace in
   ~/.local/share/bedrock-on-linux/logs/minecraft.log (grep, never cat).
 
+## How much is left
+- DONE: SSN name table builds; fake-driver handshake; console state machine
+  RE'd; trampoline FIRES (early kernel32!AllocConsole logged, runs 160/161);
+  tail dispatches flow to wine (this session); main-thread spin/DEATH cascade
+  class eliminated (observable parks instead, this session).
+- NEXT (sized): the arena/section address-space choreography — steps 1-4 above
+  are concrete experiments with decision rules; the game dies/parks inside
+  them today.
+- LATER (sized): CONOUT$/stdio handles once the console allocs survive (the
+  trampoline + console-name-open wrapper paths are already instrumented).
+- LATER (unsized): lsass.exe helper handshake; a rendered game frame.  Both
+  are uncharted past the furthest point reached — no experiment written for
+  them yet; do not treat that as an estimate.
+- PORT (later): Blockintosh port of everything proven here.
+
 ## Runbook (unchanged, verified again x4 this session)
 Two background procs (tools.process.start works well): watcher
 `python3 -u /tmp/d2_gp_watch.py > /tmp/d2_watchNNN.log 2>&1` + launcher
