@@ -15,9 +15,6 @@ doc corrects it). Older docs kept for history.
 - Deployed artifact verified in sync: repo `lpcemu.so` ==
   `~/.local/share/bedrock-on-linux/proton/GDK-Proton-xuser/files/lib/lpcemu.so`,
   md5 `8ce287e683cc9a72e6ca5a12e66f752a`.
-- Commit discipline: upstream already merged (`ebc34a2`); do not commit or
-  push without asking the user (established ritual: they say "pull and
-  commit" / "ready to push").
 - Environment at close: no game/wine/umu processes; 13 stray `d2_gp_watch.py`
   watchers from earlier runs killed (all confirmed exit -15). No game was
   launched this session — all work was read-only static analysis of existing

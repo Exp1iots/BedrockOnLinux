@@ -143,7 +143,6 @@ If the scan finds no writer for `0xae76fe0`, consider dynamic debugging. Set a b
 6. Check the relevant WineGDK source and patches before proposing an engine change.
 7. Prefer a minimal, reversible diagnostic or compatibility fix. Avoid binary patching or disabling protection until the cause is established.
 8. Add focused tests for any launcher-side change. Run the relevant existing tests and report unrelated environment failures separately.
-9. Do not commit, push, or alter upstream state without the user's approval.
 
 ## User's system paths
 

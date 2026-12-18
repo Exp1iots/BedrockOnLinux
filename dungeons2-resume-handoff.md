@@ -329,4 +329,3 @@ backed up under ~/.local/share/bedrock-on-linux/backups/xgr/).
   persisted before the reboot: xgameruntime backups in
   `~/.local/share/bedrock-on-linux/backups/xgr/`.
 - Pre-existing unrelated test failure: `tests/test_store_titles.py:676`.
-- Do not commit or push without the user's approval.

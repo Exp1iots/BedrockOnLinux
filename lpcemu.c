@@ -1194,20 +1194,20 @@ static const u8 GATE_STUB[20] = {
  *   +04 eb 10                jmp +0x10              (over magic/pad)
  *   +06 <magic b6> <magic b7>
  *   +08 .. +15               pad
- *   +16 3d d9 01 00 00       cmp eax,0x1d9          (game SSN max +1)
+ *   +16 3d 00 08 00 00       cmp eax,0x800          (table capacity)
  *   +1b 73 2b                jae error              (+0x48)
- *   +1d 0f b7 04 45 <t32>    movzx eax,word [GATE_REMAP + eax*2]
+ *   +1d 0f b7 04 45 <t32>    movzx eax,word [TDT_REMAP + eax*2]
  *   +25 66 3d ff ff          cmp ax,0xffff
  *   +29 74 1d                je error               (+0x48)
  *   +2b ff 14 25 00 10 fe 7f call [0x7ffe1000]
  *   +32 c3                   ret
  *   +48 b8 1c 00 00 c0       mov eax,0xc000001c     (error)
  *   +4d c3                   ret
- * The 512-entry word table follows at page+0x80 (imm32 at stub+0x21). */
+ * The 2048-entry word table lives at page+TDT_REMAP (imm32 at stub+0x21). */
 static const u8 GATE_STUB_V3[0x4e] = {
     0x4C,0x87,0x3C,0x24, 0xEB,0x10, 0x5A,0xCA,
     0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90, 0x90,0x90,
-    0x3D,0xD9,0x01,0x00,0x00,
+    0x3D,0x00,0x08,0x00,0x00,
     0x73,0x2B,
     0x0F,0xB7,0x04,0x45, 0x00,0x00,0x00,0x00,   /* imm32 patched at runtime */
     0x66,0x3D,0xFF,0xFF,
@@ -1223,10 +1223,14 @@ static const u8 GATE_STUB_V3[0x4e] = {
 /* Win10 22H2 (build 19045) SSN -> wine stub SSN. Generated from j00ru
  * windows-syscalls x64/nt.csv (22H2 column) against wine PE ntdll stub
  * order (mov r10,rcx; mov eax,N at stub+3, export-mapped). 0xFFFF = no
- * wine stub.  NOTE: install_engine() overwrites this table in the engine
- * page with a pure IDENTITY map at runtime — the game resolves live wine
- * SSNs at init and dispatches them directly, so any translation corrupts
- * init.  The table below is kept only as the reference 19045->wine map
+ * wine stub.  NOTE: install_engine() fills the engine-page table at
+ * TDT_REMAP with an IDENTITY map as a fallback, and build_remap_table()
+ * overwrites it with the TRUE {alphabetical ntdll export index -> live
+ * wine SSN} map parsed from the running ntdll PE (the game's tree values
+ * are the builder's alphabetical walk counter — NtAllocateVirtualMemory
+ * is index 123 but its wine stub SSN is 0x18; identity dispatched the
+ * wrong syscall on every unit).  The table below is kept only as the
+ * reference 19045->wine map
  * (0x9e->0x73 NtCompleteConnectPort, 0xa0->0x74 NtConnectPort,
  * 0xb8->0x81 NtCreatePort). */
 static const unsigned short GATE_REMAP[512] = {
@@ -1369,6 +1373,11 @@ static int engine_slot_write(u64 val)
  * Out-of-range (>= 0x1d9) and unmapped (0xffff) SSNs return
  * STATUS_INVALID_SYSTEM_SERVICE without touching wine's dispatcher. */
 #define TDT_SLOT     0x7ffe1000ULL
+/* 0x500 — the run-124..128-proven layout.  (Run 131's "storm at +4"
+ * was NOT the game churning the slot: it was the logger's replay jmp
+ * computing rip-after as lg+n+5 with n = the index AFTER the E9 — one
+ * too many — landing every replay at TDT_CODE+4.  Fixed below; the
+ * layout stays as proven.) */
 #define TDT_CODE     0x500
 #define TDT_ORIG     0x6a0
 #define TDT_NLO      0x6a8
@@ -1380,21 +1389,38 @@ static int engine_slot_write(u64 val)
 #define TDT_LASTSSN  0x6d8
 #define TDT_FAKECNT  0x6e0
 #define TDT_SPINOK   0x6e8   /* 64-byte bitmap, 512 SSN bits (D2_SPINOK) */
-#define TDT_FWDCNT   0x730   /* dispatches forwarded unchanged (SSN>=0x1d9) */
+#define TDT_FWDCNT   0x730   /* dispatches forwarded unchanged (SSN>=0x800) */
 #define TDT_DENYCNT  0x738   /* sweep self-destruct denies (0x2c/0x2d c0000005) */
 #define TDT_BADSSNCNT 0x740  /* gate calls with garbage eax (>=0x10000) refused */
-/* CODE sits at 0x500: the thunk grew to 0x105 bytes (terminate guard +
- * BADSSN garbage-eax check) and 0x500+0x105 = 0x605 stays below the TDT
- * slots at 0x6a0 and the FAKECNT/SPINOK memset at 0x6e0 (run 82: an
- * overlap zeroed the FAIL path's ret -> silent death). */
-/* diagnostics (engine mapping is 4 pages; all sub-4GB abs32-reachable):
+#define TDT_BRET      0x760  /* last BADSSN caller return address (run 124: identify the 43 garbage-eax callers) */
+#define TDT_BRCX      0x768  /* last BADSSN rcx */
+#define TDT_BRDX      0x770  /* last BADSSN rdx */
+#define TDT_DLSEQ     0xbf8  /* dispatch-logger sequence counter (run 128) */
+#define TDT_DLRING    0xc00  /* 8 x 32B: {seq, trampoline ret, caller, SSN} */
+#define TDT_DLCODE    0xd00  /* dispatch logger stub (entry-patched, ~100B) */
+/* CODE sits at 0x500: the thunk grew to 0x11f bytes (terminate guard +
+ * BADSSN garbage-eax check + BADSSN caller telemetry) and 0x500+0x11f =
+ * 0x61f stays below the TDT slots at 0x6a0 and the FAKECNT/SPINOK
+ * memset at 0x6e0 (run 82: an overlap zeroed the FAIL path's ret ->
+ * silent death). */
+/* diagnostics (engine mapping is 16 pages; all sub-4GB abs32-reachable):
  * per-orig-SSN dispatch counters, fail-path counters and last rcx/rdx —
- * written by the thunk itself at build time (never hot-patched). */
-#define TDT_DIAGCNT  0x1000  /* u32[512]: shift-path dispatches per SSN */
-#define TDT_DIAGFAIL 0x1800  /* u32[512]: .fail entries per SSN */
-#define TDT_DIAGRCX  0x2000  /* u64[512]: last rcx per SSN */
-#define TDT_DIAGRDX  0x3000  /* u64[512]: last rdx per SSN */
+ * written by the thunk itself at build time (never hot-patched).
+ * The game's tree values are ALPHABETICAL ntdll export indexes (run
+ * 133/27: the builder stores its in-order walk counter, up to 1462 for
+ * wine's 1463 named exports), so every array is sized u32/u64[2048] and
+ * the remap table is 2048 words at TDT_REMAP. */
+#define TDT_DIAGCNT  0x1000  /* u32[2048]: shift-path dispatches per index */
+#define TDT_DIAGFAIL 0x3000  /* u32[2048]: .fail entries per index */
+#define TDT_DIAGRCX  0x5000  /* u64[2048]: last rcx per index */
+#define TDT_DIAGRDX  0x9000  /* u64[2048]: last rdx per index */
+#define TDT_REMAP    0xd000  /* u16[2048]: alphabetical export index -> live wine SSN */
+#define TDT_ZERO     0xe000  /* 8KB zero region: the SPINOK bt reads here for
+                              * indexes >= 512 (bit offset is unbounded in bt
+                              * [abs],r11d and used to run into TDT slots) */
 static volatile int g_thunk_installed;
+static volatile int g_remap_built;   /* true {index -> wine SSN} table in place */
+static volatile int g_gp_nop_done;   /* builder GP1/GP2 stores NOPed */
 
 static int install_dispatcher_thunk(u8 *pg)
 {
@@ -1479,9 +1505,10 @@ static int install_dispatcher_thunk(u8 *pg)
          * (win32k SSNs 0x1000+ dispatch through the same slot; run 74
          * killed user32 init rejecting SSN 0x147a).  .shift (any other
          * caller = game engine) records diagnostics and consults the
-         * D2_SPINOK bitmap (listed SSN -> fake STATUS_SUCCESS); SSNs
-         * under 0x1d9 go through the identity remap table; 0x1d9..
-         * 0xffff is FORWARDED UNCHANGED to [ORIG] (.fwd, counted in
+         * D2_SPINOK bitmap (listed SSN -> fake STATUS_SUCCESS); indexes
+         * under 0x800 go through the TDT_REMAP table ({alphabetical
+         * ntdll export index -> live wine SSN}); 0x800..0xffff is
+         * FORWARDED UNCHANGED to [ORIG] (.fwd, counted in
          * FWDCNT) — never fabricate errors for plausible win32k SSNs
          * (run 74: .fail indexed DIAGFAIL with SSN 0x147a past the
          * mapping).  Garbage eax (>= 0x10000 — a stale NTSTATUS the
@@ -1489,7 +1516,7 @@ static int install_dispatcher_thunk(u8 *pg)
          * .badssn: STATUS_INVALID_SYSTEM_SERVICE without dispatching
          * (run 118: forwarding 0xc0000027 sent wine's dispatcher wild,
          * infinite rip=page+0x53 fault storm).
-         * .fail only fires for unmapped game SSNs (<0x1d9, table says
+         * .fail only fires for unmapped game indexes (<0x800, table says
          * 0xffff) and returns STATUS_INVALID_SYSTEM_SERVICE.
          * r11 is scratch on the syscall ABI; r10 untouched.  Every
          * rip-relative disp below is patched at its exact position
@@ -1515,7 +1542,15 @@ static int install_dispatcher_thunk(u8 *pg)
             0x4D, 0x3B, 0x1D, 0, 0, 0, 0,     /* 0x37 cmp r11,[rip+NLO] */
             0x72, 0x0B,                       /* 0x3e jb WCHK */
             0x4D, 0x3B, 0x1D, 0, 0, 0, 0,     /* 0x40 cmp r11,[rip+NHI] */
-            0x73, 0x14,                       /* 0x47 jb PASS (in ntdll) */
+            0x72, 0x14,                       /* 0x47 jb PASS (in ntdll:
+                                                 r11 < NHI — run 135: this
+                                                 byte was 0x73/jae BY TYPO,
+                                                 inverting the check: every
+                                                 caller shifted, and the
+                                                 true index table failed
+                                                 wine's own SSNs; the old
+                                                 identity table masked it
+                                                 by remapping 1:1) */
             0xEB, 0x19,                       /* 0x49 jmp SHIFT */
             0x4D, 0x3B, 0x1D, 0, 0, 0, 0,     /* 0x4b WCHK: cmp r11,[rip+WLO] */
             0x72, 0x10,                       /* 0x52 jb SHIFT */
@@ -1526,7 +1561,7 @@ static int install_dispatcher_thunk(u8 *pg)
             0x58,                             /* 0x64 SHIFT: pop rax */
             0x89, 0x05, 0, 0, 0, 0,           /* 0x65 mov [rip+LASTSSN],eax */
             0x41, 0x89, 0xC3,                 /* 0x6b mov r11d,eax */
-            0x3D, 0xD9, 0x01, 0, 0,           /* 0x6e cmp eax,0x1d9 */
+            0x3D, 0x00, 0x08, 0, 0,           /* 0x6e cmp eax,0x800 */
             0x73, 0x7B,                       /* 0x73 jae BADSSN (0xf0) */
             0x42, 0xFF, 0x04, 0x9D, 0, 0, 0, 0,/* 0x75 inc dword [DIAGCNT+r11*4] */
             0xB8, 0, 0, 0, 0,                 /* 0x7d mov eax,DIAGRCX */
@@ -1561,12 +1596,89 @@ static int install_dispatcher_thunk(u8 *pg)
             0x3D, 0, 0x01, 0, 0,              /* 0xf0 BADSSN: cmp eax,0x10000 */
             0x72, 0xCA,                       /* 0xf5 jb FWD (plausible win32k) */
             0xF0, 0x48, 0xFF, 0x05, 0, 0, 0, 0,/* 0xf7 lock inc qword [rip+BADSSNCNT] */
-            0xB8, 0x1C, 0, 0, 0xC0,           /* 0xff mov eax,0xc000001c */
-            0xC3,                             /* 0x104 ret (garbage eax -> clean error) */
+            0x48, 0x8B, 0x44, 0x24, 0x08,     /* 0xff mov rax,[rsp+8] (game caller ret;
+                                                 entry state: [rsp]=0x57 trampoline ret,
+                                                 [rsp+8]=caller — SHIFT already popped) */
+            0x48, 0x89, 0x05, 0, 0, 0, 0,     /* 0x104 mov [rip+BRET],rax */
+            0x48, 0x89, 0x0D, 0, 0, 0, 0,     /* 0x10b mov [rip+BRCX],rcx */
+            0x48, 0x89, 0x15, 0, 0, 0, 0,     /* 0x112 mov [rip+BRDX],rdx */
+            0xB8, 0x1C, 0, 0, 0xC0,           /* 0x119 mov eax,0xc000001c */
+            0xC3,                             /* 0x11e ret (garbage eax -> clean error) */
         };
 
         memcpy(t, code, sizeof(code));
-        u32 tab = (u32)(u64)(pg + 0x80);
+        /* dispatch logger (run 128): the derailed dispatch never
+         * completes (ok frozen at 2188), so the dthunk entry must
+         * record EVERY gate dispatch — seq + caller + SSN in a 64-slot
+         * ring at TDT_DLRING; derail_heal dumps the tail at DHEAL0.
+         * Entry patch: cmp eax,0x2c (5B) -> jmp logger; logger replays
+         * the displaced cmp and jmps back to TDT_CODE+5. */
+        {
+            u8 *lg = pg + TDT_DLCODE;
+            u8 *ring = pg + TDT_DLRING;
+            u64 seq_addr = (u64)(pg + TDT_DLSEQ);
+            u8 c[136];
+            int n = 0;
+            /* ring zeroing BEFORE the logger write: 0xc00+0x100 ends at
+             * 0xd00 where the logger lives (run 129: memset 0x200 wiped
+             * the logger and every dispatch died at rip=0xd00 zeros) */
+            memset(ring, 0, 0x100);
+            *(volatile u64 *)(pg + TDT_DLSEQ) = 0;
+            c[n++] = 0x9C;                          /* pushfq */
+            c[n++] = 0x50;                          /* push rax */
+            c[n++] = 0x51;                          /* push rcx */
+            c[n++] = 0x52;                          /* push rdx */
+            c[n++] = 0x56;                          /* push rsi */
+            c[n++] = 0x57;                          /* push rdi */
+            c[n++] = 0x41; c[n++] = 0x52;           /* push r10 */
+            c[n++] = 0x41; c[n++] = 0x53;           /* push r11 */
+            c[n++] = 0x48; c[n++] = 0xA1;           /* mov rax,[seq] */
+            memcpy(c + n, &seq_addr, 8); n += 8;
+            c[n++] = 0x48; c[n++] = 0xFF; c[n++] = 0xC0;   /* inc rax */
+            c[n++] = 0x48; c[n++] = 0xA3;           /* mov [seq],rax */
+            memcpy(c + n, &seq_addr, 8); n += 8;
+            c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0xC1;   /* mov rcx,rax */
+            c[n++] = 0x48; c[n++] = 0x83; c[n++] = 0xE0; c[n++] = 0x07; /* and rax,7 */
+            c[n++] = 0x48; c[n++] = 0xC1; c[n++] = 0xE0; c[n++] = 0x05; /* shl rax,5 */
+            c[n++] = 0x48; c[n++] = 0x05;           /* add rax,ring */
+            { u32 lo = (u32)(u64)ring; memcpy(c + n, &lo, 4); n += 4; }
+            c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x08;   /* [slot]=seq */
+            /* entry frame: [rsp]=trampoline ret, [rsp+8]=caller;
+             * saved rax (SSN) at [rsp+0x30] (flags + 7 regs below) */
+            c[n++] = 0x48; c[n++] = 0x8B; c[n++] = 0x54; c[n++] = 0x24; c[n++] = 0x40; /* rdx=[rsp+0x40] tramp ret */
+            c[n++] = 0x48; c[n++] = 0x8B; c[n++] = 0x74; c[n++] = 0x24; c[n++] = 0x48; /* rsi=[rsp+0x48] caller */
+            c[n++] = 0x48; c[n++] = 0x8B; c[n++] = 0x7C; c[n++] = 0x24; c[n++] = 0x30; /* rdi=[rsp+0x30] SSN */
+            c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x50; c[n++] = 0x08;   /* [slot+8]=tret */
+            c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x70; c[n++] = 0x10;   /* [slot+16]=caller */
+            c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x78; c[n++] = 0x18;   /* [slot+24]=ssn */
+            c[n++] = 0x41; c[n++] = 0x5B;           /* pop r11 */
+            c[n++] = 0x41; c[n++] = 0x5A;           /* pop r10 */
+            c[n++] = 0x5F;                          /* pop rdi */
+            c[n++] = 0x5E;                          /* pop rsi */
+            c[n++] = 0x5A;                          /* pop rdx */
+            c[n++] = 0x59;                          /* pop rcx */
+            c[n++] = 0x58;                          /* pop rax */
+            c[n++] = 0x9D;                          /* popfq */
+            c[n++] = 0x3D; c[n++] = 0x2C; c[n++] = 0; c[n++] = 0; c[n++] = 0; /* cmp eax,0x2c */
+            c[n++] = 0xE9;                          /* jmp TDT_CODE+5 */
+            /* n = the index AFTER the E9 here; the E9 sits at lg+(n-1),
+             * so rip-after = lg+(n-1)+5 = lg+n+4.  (Run 131: "+5" here
+             * landed every replay one byte short, at TDT_CODE+4 — the
+             * displaced cmp's last byte — and the resulting fault storm
+             * made the loader's syscalls fail -> IAT-write fault ->
+             * wine handler spin -> freeze.) */
+            { s32 rr = (s32)((u64)(pg + TDT_CODE + 5) - ((u64)lg + n + 4));
+              memcpy(c + n, &rr, 4); n += 4; }
+            memcpy(lg, c, n);
+            /* entry patch over the body's first 5 bytes */
+            { u8 ent[5] = {0xE9, 0, 0, 0, 0};
+              s32 rr = (s32)((u64)lg - ((u64)(pg + TDT_CODE) + 5));
+              memcpy(ent + 1, &rr, 4);
+              memcpy(t, ent, 5);
+              LOGF("dthunk: dispatch logger at %lx ring=%lx entry->%lx (%dB)",
+                   (u64)lg, (u64)ring, (u64)lg, n); }
+        }
+        u32 tab = (u32)(u64)(pg + TDT_REMAP);
         memcpy(t + 0xa9, &tab, 4);
         /* rip-relative data slots: disp at start+opcode bytes; rel end = insn end */
         u32 r;
@@ -1598,6 +1710,14 @@ static int install_dispatcher_thunk(u8 *pg)
         memcpy(t + 0xd3, &r, 4);
         r = (u32)((u64)pg + TDT_BADSSNCNT - ((u64)pg + TDT_CODE + 0xff));
         memcpy(t + 0xfb, &r, 4);
+        /* BADSSN telemetry stores (run 124): who calls the gate with a
+         * stale NTSTATUS in eax — the derailment's upstream disease */
+        r = (u32)((u64)pg + TDT_BRET - ((u64)pg + TDT_CODE + 0x10a));
+        memcpy(t + 0x107, &r, 4);
+        r = (u32)((u64)pg + TDT_BRCX - ((u64)pg + TDT_CODE + 0x111));
+        memcpy(t + 0x10e, &r, 4);
+        r = (u32)((u64)pg + TDT_BRDX - ((u64)pg + TDT_CODE + 0x118));
+        memcpy(t + 0x115, &r, 4);
         /* abs32 data bases (sub-4GB engine mapping) */
         u32 a;
         a = (u32)(u64)(pg + TDT_DIAGCNT);
@@ -1606,7 +1726,11 @@ static int install_dispatcher_thunk(u8 *pg)
         memcpy(t + 0x7e, &a, 4);
         a = (u32)(u64)(pg + TDT_DIAGRDX);
         memcpy(t + 0x87, &a, 4);
-        a = (u32)(u64)(pg + TDT_SPINOK);
+        /* bt [abs],r11d reads unbounded past the 512-bit SPINOK bitmap
+         * for game indexes >= 512 (they'd hit the TDT slot bytes); point
+         * it at the always-zero TDT_ZERO region instead.  D2_SPINOK's
+         * bitmap below is inert with the true-index table. */
+        a = (u32)(u64)(pg + TDT_ZERO);
         memcpy(t + 0x94, &a, 4);
         a = (u32)(u64)(pg + TDT_DIAGFAIL);
         memcpy(t + 0xdb, &a, 4);
@@ -1636,7 +1760,7 @@ static int install_dispatcher_thunk(u8 *pg)
     *(u64 *)(pg + TDT_NHI)  = nhi;
     *(u64 *)(pg + TDT_WLO)  = wlo;
     *(u64 *)(pg + TDT_WHI)  = whi;
-    memset(pg + 0x1000, 0, 0x3000);   /* TDT_DIAG* + TDT_FAKECNT + TDT_SPINOK */
+    memset(pg + 0x1000, 0, 0xc000);   /* TDT_DIAG* arrays (2048 entries each) */
     *(u64 *)(pg + TDT_OKCNT) = 0;
     *(u64 *)(pg + TDT_FAILCNT) = 0;
     *(u64 *)(pg + TDT_LASTSSN) = 0xffffffffffffffffULL;
@@ -1650,14 +1774,16 @@ static int install_dispatcher_thunk(u8 *pg)
         u8 *v3call = pg + 0x2b;
         static const u8 expect[7] = {0xFF,0x14,0x25,0x00,0x10,0xFE,0x7F};
         if (memcmp(v3call, expect, 7) == 0) {
-            u8 patch[7] = {0xFF,0x25,0,0,0,0,0x90};   /* jmp [rip+d]; nop */
-            /* jmp is 6 bytes at v3call: rip-after = v3call+6 = pg+0x31.
-             * Target = the terminate guard block at pg+0x480 (which
-             * tail-jmps [ORIG] for every non-deny dispatch). */
-            u32 rel = (u32)(0x480 - 0x31);
-            memcpy(patch + 2, &rel, 4);
+            /* DIRECT jmp to the guard block at pg+0x480 (run 130: the
+             * old FF 25 patch made rip-after+rel land ON 0x480, so the
+             * cpu loaded the guard's CODE bytes as the jump target ->
+             * non-canonical #GP on first V3-tail execution).  E9 rel32:
+             * rip-after = 0x30, rel = 0x480-0x30 = 0x450. */
+            u8 patch[7] = {0xE9,0,0,0,0, 0x90,0x90};
+            u32 rel = (u32)(0x480 - 0x30);
+            memcpy(patch + 1, &rel, 4);
             memcpy(v3call, patch, 7);
-            LOGF("dthunk: V3+0x2b call [0x7ffe1000] -> jmp [page+480] guard (deny 2c/2d c0000005)");
+            LOGF("dthunk: V3+0x2b call [0x7ffe1000] -> jmp page+480 guard (deny 2c/2d c0000005)");
         } else {
             LOGF("dthunk: V3+0x2b bytes unexpected (%02x%02x%02x) — not patched",
                  v3call[0], v3call[1], v3call[2]);
@@ -1857,6 +1983,175 @@ static int g_gate_remap = 1;   /* D2_NOREMAP=1 disables the SSN remap */
 static const u32 PARK_XCHG = 0x243C874CU;            /* 4c 87 3c 24 */
 static const u64 NOP8 = 0x9090909090909090ULL;
 
+/* ---- true game remap table (run 133/27 root cause) ---------------- *
+ * The game's init walks wine's PE ntdll export table, inserts every
+ * named export into a std::map keyed by name, then an in-order walk
+ * stores the walk counter at tree node+0x28 — the units dispatch with
+ * that ALPHABETICAL INDEX in eax, not a Windows SSN.  Parse the same PE
+ * here (the engine lives in the game process; direct reads see exactly
+ * what the game's builder sees) and store each export's live wine stub
+ * SSN (mov r10,rcx; mov eax,N) at TDT_REMAP[index].  AddressOfNames is
+ * sorted alphabetically, so its index IS the walk counter; the
+ * NtAllocateVirtualMemory canary (idx 123 -> 0x18, frozen run 133)
+ * verifies the layout assumption at runtime.
+ * Returns 0 when the table is built, -1 when the image wasn't ready
+ * (call again from the next beat — run 134: seen_mz can fire while only
+ * the exe header page is mapped, with the PE ntdll not yet visible and
+ * .text reading as zeros).  Failure logs are throttled (1st + 64th). */
+static int g_remap_failures;
+static int build_remap_table(u8 *pg)
+{
+    u16 *rt = (u16 *)(pg + TDT_REMAP);
+    u64 base = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    int ntdll_lines = 0, scanned = 0;
+    if (!f) {
+        if (g_remap_failures++ % 64 == 0)
+            LOGF("remap: /proc/self/maps fopen failed (errno %d)", errno);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        scanned++;
+        if (!strstr(line, "/ntdll.dll")) continue;
+        ntdll_lines++;
+        u64 b = strtoul(line, NULL, 16);
+        u16 mz = 0;
+        /* direct MMU read: /proc/self/mem returns EIO on this game's
+         * re-mapped pages even from inside the process (run 134) */
+        if (b && direct_peek(b, &mz, 2) == 0 && mz == 0x5A4D) { base = b; break; }
+    }
+    fclose(f);
+    if (!base) {
+        static const u64 cands[] = { 0x6ffffff30000ULL, 0x6ffffff31000ULL };
+        for (size_t i = 0; i < sizeof(cands)/sizeof(cands[0]); i++) {
+            u16 mz = 0;
+            if (direct_peek(cands[i], &mz, 2) == 0 && mz == 0x5A4D) { base = cands[i]; break; }
+        }
+    }
+    if (!base) {
+        if (g_remap_failures++ % 64 == 0)
+            LOGF("remap: PE ntdll not found (%d lines, %d ntdll hits) — retrying", scanned, ntdll_lines);
+        return -1;
+    }
+    const u8 *img = (const u8 *)(uintptr_t)base;
+    u32 lfanew;
+    memcpy(&lfanew, img + 0x3c, 4);
+    if (lfanew < 0x40 || lfanew > 0x1000 || memcmp(img + lfanew, "PE\0\0", 4) != 0) {
+        if (g_remap_failures++ % 64 == 0)
+            LOGF("remap: ntdll PE header bad (lfanew=%x) — retrying", lfanew);
+        return -1;
+    }
+    const u8 *nt = img + lfanew;
+    u32 exp_rva;
+    memcpy(&exp_rva, nt + 0x88, 4);          /* DataDirectory[0] = export */
+    if (!exp_rva || exp_rva > 0x2000000) {
+        if (g_remap_failures++ % 64 == 0)
+            LOGF("remap: ntdll export dir rva bad (%x) — retrying", exp_rva);
+        return -1;
+    }
+    const u8 *ed = img + exp_rva;
+    u32 nfun, nnames, aof, aon, aoo;
+    memcpy(&nfun,   ed + 0x14, 4);
+    memcpy(&nnames, ed + 0x18, 4);
+    memcpy(&aof,    ed + 0x1c, 4);
+    memcpy(&aon,    ed + 0x20, 4);
+    memcpy(&aoo,    ed + 0x24, 4);
+    for (u32 i = 0; i < 2048; i++)
+        rt[i] = 0xffff;
+    u32 cap = nnames < 2048 ? nnames : 2048;
+    int mapped = 0, nav_idx = -1;
+    u32 nav_ssn = 0xffff;
+    for (u32 i = 0; i < cap; i++) {
+        u32 name_rva, frva;
+        u16 ordv;
+        memcpy(&name_rva, img + aon + (u64)i * 4, 4);
+        memcpy(&ordv, img + aoo + (u64)i * 2, 2);
+        if (ordv < nfun && name_rva > 0x1000 && name_rva < 0x10000000) {
+            memcpy(&frva, img + aof + (u64)ordv * 4, 4);
+            if (frva > 0x1000 && frva < 0x10000000) {
+                const u8 *stub = img + frva;
+                /* wine syscall stub: 4c 8b d1 b8 <ssn32>
+                 *                  = mov r10,rcx; mov eax,ssn */
+                if (stub[0] == 0x4c && stub[1] == 0x8b &&
+                    stub[2] == 0xd1 && stub[3] == 0xb8) {
+                    u32 ssn;
+                    memcpy(&ssn, stub + 4, 4);
+                    if (ssn < 0x8000) { rt[i] = (u16)ssn; mapped++; }
+                }
+            }
+            if (strcmp((const char *)(img + name_rva),
+                       "NtAllocateVirtualMemory") == 0) {
+                nav_idx = (int)i;
+                nav_ssn = rt[i];
+            }
+        }
+    }
+    LOGF("remap: ntdll=%lx names=%u mapped=%d NtAllocateVirtualMemory idx=%d ssn=%#x%s",
+         base, nnames, mapped, nav_idx, nav_ssn,
+         (nav_idx == 123 && nav_ssn != 0xffff) ? "" :
+         "  (LAYOUT UNEXPECTED — expect idx 123, stub ssn 0x18)");
+    return 0;
+}
+
+/* ---- builder gate_ptr store NOPs (run 133 addresses) --------------- *
+ * The init's gate-page builder ends with two stores into gate_ptr:
+ *   GP1 0x1480ae466  48 89 05 73 8b dc 02   mov [0x14ae76fe0],rax  (7B)
+ *   GP2 0x1480ae55e  48 01 1d 7b 8a dc 02   add [0x14ae76fe0],rbx  (7B)
+ * With the remap table fixed the builder's alloc SUCCEEDS, so GP1 would
+ * re-point gate_ptr at the game's own thunk page whose single stub is a
+ * raw `syscall` — eax there is the tree INDEX, meaningless to the Linux
+ * kernel.  NOP both so gate_ptr stays on the engine trampoline forever;
+ * GP2 is an `add`, so NOPing GP1 alone would leave GP2 biasing the
+ * trampoline pointer by the stub offset.
+ * Returns 0 when both stores are NOPed, -1 when the image wasn't ready
+ * (call again from the next beat — run 134: seen_mz can fire while .text
+ * still reads as zeros).  Failure logs are throttled (1st + 64th). */
+static int g_gp_nop_failures;
+static int builder_gp_nop(void)
+{
+    static const u8 want1[7] = { 0x48,0x89,0x05,0x73,0x8b,0xdc,0x02 };
+    static const u8 want2[7] = { 0x48,0x01,0x1d,0x7b,0x8a,0xdc,0x02 };
+    static const u8 nops[7]  = { 0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+    u8 cur[7];
+    if (getenv("D2_NOGPNOP")) {
+        LOGF("builder-gp: D2_NOGPNOP set — stores left alone");
+        return 0;
+    }
+    if (direct_peek(INIT_STORE_GP1, cur, 7) != 0 ||
+        (memcmp(cur, want1, 7) && memcmp(cur, nops, 7))) {
+        if (g_gp_nop_failures++ % 64 == 0) {
+            if (direct_peek(INIT_STORE_GP1, cur, 7) != 0)
+                LOGF("builder-gp: peek failed at %lx (retrying)", (u64)INIT_STORE_GP1);
+            else
+                LOGF("builder-gp: GP1 bytes %02x%02x%02x%02x%02x%02x%02x unexpected (retrying)",
+                     cur[0],cur[1],cur[2],cur[3],cur[4],cur[5],cur[6]);
+        }
+        return -1;
+    }
+    if (!memcmp(cur, nops, 7)) { LOGF("builder-gp: already NOPed"); return 0; }
+    if (direct_peek(INIT_STORE_GP2, cur, 7) != 0 || memcmp(cur, want2, 7)) {
+        if (g_gp_nop_failures++ % 64 == 0)
+            LOGF("builder-gp: GP2 bytes unexpected at %lx (retrying)", (u64)INIT_STORE_GP2);
+        return -1;
+    }
+    if (mprotect((void *)0x1480ae000ULL, 0x1000,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGF("builder-gp: mprotect failed (errno %d)", errno);
+        return -1;
+    }
+    if (direct_poke(INIT_STORE_GP1, nops, 7) != 0 ||
+        direct_poke(INIT_STORE_GP2, nops, 7) != 0) {
+        if (g_gp_nop_failures++ % 64 == 0)
+            LOGF("builder-gp: direct poke FAILED (retrying)");
+        return -1;
+    }
+    direct_peek(INIT_STORE_GP1, cur, 7);
+    LOGF("builder-gp: GP1 %lx + GP2 %lx -> NOP (readback %02x%02x)",
+         (u64)INIT_STORE_GP1, (u64)INIT_STORE_GP2, cur[0], cur[1]);
+    return 0;
+}
+
 /* build the engine page (V3 stub + remap table, sub-4GB for the table's
  * absolute disp32) and install it at [0x7ffe0100].  The game's own gate
  * machinery (init, gate_ptr, trampolines) is left completely alone: every
@@ -1870,13 +2165,13 @@ static u64 install_engine(void)
                                  0x40000000, 0x60000000, 0x70000000 };
     u8 *pg = NULL;
     for (size_t hi = 0; hi < sizeof(hints) / sizeof(hints[0]); hi++) {
-        void *q = mmap((void *)(uintptr_t)hints[hi], 0x4000,
+        void *q = mmap((void *)(uintptr_t)hints[hi], 0x10000,
                        PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (q == MAP_FAILED)
             continue;
         if ((u64)q >> 32) {
-            munmap(q, 0x4000);
+            munmap(q, 0x10000);
             continue;
         }
         pg = q;
@@ -1888,18 +2183,21 @@ static u64 install_engine(void)
     }
     u8 magic_b6 = getenv("D2_NOSTATIC") ? 0xC3 : 0x7F;
     u8 magic_b7 = getenv("D2_NOSTATIC") ? 0x90 : 0xC3;
-    u32 taddr = (u32)(u64)pg + 0x80;
+    u32 taddr = (u32)(u64)pg + TDT_REMAP;
     memcpy(pg, GATE_STUB_V3, sizeof(GATE_STUB_V3));
     pg[6] = magic_b6; pg[7] = magic_b7;
     memcpy(pg + 0x21, &taddr, 4);          /* movzx table imm32 */
-    /* Pure IDENTITY dispatch table.  The game's tree maps magic -> LIVE
-     * wine SSNs (its init hashes ntdll exports and parses the stubs
-     * itself), so any 22H2->wine translation here corrupts them: the old
-     * table's 0xffff holes above 0x62 turned tree SSNs like 0x70 or
-     * 0x102 into STATUS_INVALID_SYSTEM_SERVICE. */
+    /* IDENTITY fallback table at TDT_REMAP.  The game's tree values are
+     * NOT wine SSNs: they are the builder's ALPHABETICAL export walk
+     * counter (run 133/27: NtAllocateVirtualMemory = index 123, but its
+     * wine stub SSN is 0x18 — identity dispatched the wrong syscall on
+     * every unit and the init's gate-page alloc always failed, storing
+     * gate_ptr=0).  build_remap_table() overwrites this with the true
+     * {index -> live wine SSN} map as soon as the game image is up; on
+     * build failure (or D2_OLDIDENT) we keep identity and log loudly. */
     {
-        u16 *rt = (u16 *)(pg + 0x80);
-        for (int i = 0; i < 512; i++)
+        u16 *rt = (u16 *)(pg + TDT_REMAP);
+        for (int i = 0; i < 2048; i++)
             rt[i] = (u16)i;
     }
     /* Gate trampoline at +0x50: the exact bytes the game's own init
@@ -1977,12 +2275,176 @@ static u64 install_engine(void)
  * the tamper checks); every other SIGSEGV is forwarded to wine's
  * previous handler untouched. */
 static int g_segv_fd = -1;
+/* Executable ranges the derail heal trusts as live return addresses:
+ * ntdll.so (hook_all's maps scan) and our own text.  Defined here so the
+ * heal below can use them; the hook table code further down only uses. */
+static u64 g_ntdll_base, g_ntdll_end;   /* ntdll.so full mapping span */
+static u64 g_lpbase, g_lpend;           /* lpcemu.so executable span */
+
+/* a value that is plausibly a live code address we may resume at:
+ * must be inside an EXECUTABLE mapping (run 139: the dispatcher's saved
+ * context holds data pointers that match the wide ntdll.so span —
+ * resuming inside data is fatal).  Parses maps per call; heals are rare
+ * once they converge (the rip=0 storm was 61K fwd/s, each heal is one
+ * parse).  Falls back to the wide-range heuristic if maps can't be read. */
+static int heal_live_code(u64 v)
+{
+    char line[512];
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (f) {
+        int ok = 0;
+        while (fgets(line, sizeof(line), f)) {
+            u64 a, b; char perms[8];
+            if (sscanf(line, "%lx-%lx %4s", &a, &b, perms) != 3) continue;
+            if (v >= a && v < b) { ok = (perms[2] == 'x'); break; }
+        }
+        fclose(f);
+        return ok;
+    }
+    u64 pg = g_engine_page;
+    if (pg && v >= pg && v < pg + 0x10000) return 1;
+    if (v >= 0x140000000ULL && v < 0x148226000ULL) return 1;   /* game image */
+    if (g_ntdll_base && v >= g_ntdll_base && v < g_ntdll_end) return 1;
+    if (g_lpbase && v >= g_lpbase && v < g_lpend) return 1;
+    return 0;
+}
+
+/* derailment heal: see the comment at its only two call sites in
+ * gate_segv_handler.  Returns 1 when the context was rewritten. */
+static int derail_heal(ucontext_t *uc, u64 rip, u64 addr, const char *why)
+{
+    static volatile u64 g_dheal_cnt;
+    u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+    u64 retv = 0;
+    u64 n;
+
+    if (rsp <= 0x10000ULL || rsp >= 0x800000000000ULL)
+        return 0;
+    if (!mem_peek(rsp, &retv, 8))
+        return 0;
+    u64 adv = 8;
+    if (!retv) {
+        /* rip==0 (and refusal slot 0): the return slot and the run of
+         * slots above it are zeroed (run 138: the dispatch's save area
+         * plus 8 qwords).  One-slot-per-fault walking takes ~16 refaults
+         * and lands mid-frame; scan for the first value inside an
+         * executable mapping and resume there directly. */
+        static volatile u64 dhealw_cnt;
+        if (dhealw_cnt < 100000) {
+        /* First exec match is wrong (run 140): the dispatcher's saved
+         * context holds the CALLEE's entry pointer (a data slot) before
+         * any real return — resuming there re-enters with a shifted
+         * stack and diverges.  Take the OUTERMOST exec value within the
+         * dispatch-frame window (48 slots = the dispatcher's caller
+         * region): abandon the dispatch, refuse with c000001c, let the
+         * caller continue. */
+        u64 last_k = 0, last_v = 0;
+        for (u64 k = 1; k <= 48; k++) {
+            u64 v = 0;
+            if (mem_peek(rsp + 8 * k, &v, 8) == 0) break;   /* unmapped */
+            if (heal_live_code(v)) { last_k = k; last_v = v; }
+        }
+        if (!last_k) {
+            for (u64 k = 49; k < 256; k++) {
+                u64 v = 0;
+                if (mem_peek(rsp + 8 * k, &v, 8) == 0) break;
+                if (heal_live_code(v)) { last_k = k; last_v = v; break; }
+            }
+        }
+        if (last_k) {
+            u64 w = __sync_fetch_and_add(&dhealw_cnt, 1);
+            if (w < 100 || (w & 1023) == 0)
+                dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                        "[%d] gate-segv: DHEALW #%llu rip=0 -> %llx rsp+%llx\n",
+                        (int)getpid(), (unsigned long long)w,
+                        (unsigned long long)last_v,
+                        (unsigned long long)(8 * (last_k + 1)));
+            retv = last_v;
+            adv = 8 * (last_k + 1);
+        }
+        }
+        if (!retv)
+            return 0;
+    }
+    n = __sync_fetch_and_add(&g_dheal_cnt, 1);
+    if (n >= 100000)                 /* runaway guard: let wine crash it */
+        return 0;
+    if (n == 0) {
+        /* full derailment snapshot (run 125): who jumped wild, and what
+         * the stack held — the NULL-jump caller is the root disease */
+        static const char *gn[17] = {
+            "R8","R9","R10","R11","R12","R13","R14","R15",
+            "RDI","RSI","RBP","RBX","RDX","RAX","RCX","RSP","RIP"};
+        for (int gi = 0; gi < 17; gi++)
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "  DHEAL0 %s=%llx\n", gn[gi],
+                    (unsigned long long)
+                    uc->uc_mcontext.gregs[REG_R8 + gi]);
+        for (int qi = -8; qi < 24; qi++) {
+            u64 sv = 0;
+            mem_peek(rsp + 8 * qi, &sv, 8);
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "  DHEAL0 stk[%+d] %llx = %llx\n",
+                    qi * 8,
+                    (unsigned long long)(rsp + 8 * qi),
+                    (unsigned long long)sv);
+        }
+        /* dispatch ring tail (run 128): the derailed dispatch never
+         * completes (ok frozen), so the ring's last entry names the
+         * caller and SSN of the dispatch that kills the thread */
+        u64 pgv = g_engine_page;
+        if (pgv) {
+            u64 sq = *(volatile u64 *)(pgv + TDT_DLSEQ);
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "  DHEAL0 dlseq=%llu\n", (unsigned long long)sq);
+            for (u64 i = 1; i <= 8 && i <= sq; i++) {
+                u64 rec[4];
+                u64 slot = (sq - i) & 7;
+                memcpy(rec, (const void *)(pgv + TDT_DLRING + slot * 32), 32);
+                dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                        "  DHEAL0 dl[-%llu] seq=%llu ssn=%llx caller=%llx"
+                        " tret=%llx\n",
+                        (unsigned long long)i,
+                        (unsigned long long)rec[0],
+                        (unsigned long long)rec[3],
+                        (unsigned long long)rec[2],
+                        (unsigned long long)rec[1]);
+            }
+        }
+    }
+    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)(rsp + adv);
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)retv;
+    uc->uc_mcontext.gregs[REG_RAX] = 0xc000001cULL;
+    if (n == 0) {
+        /* run 128: freeze the whole process at the FIRST heal so the
+         * derailed thread's registers, stack and the surrounding maps
+         * can be inspected live from outside (SIGSTOP is ptrace-free).
+         * Runs 136-138: this freeze IS the observed "game freeze" — the
+         * heals themselves walk the thread back to life.  Default OFF
+         * now; D2_HEALFREEZE=1 re-enables the inspection stop. */
+        static int g_healfreeze = -1;
+        if (g_healfreeze < 0)
+            g_healfreeze = getenv("D2_HEALFREEZE") ? 1 : 0;
+        if (g_healfreeze)
+            kill(getpid(), SIGSTOP);
+    }
+    if (n < 40 || (n & 4095) == 0)
+        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                "[%d] gate-segv: DERAILHEAL #%llu %s rip=%llx addr=%llx"
+                " -> ret=%llx rsp=%llx\n",
+                (int)getpid(), (unsigned long long)n, why,
+                (unsigned long long)rip, (unsigned long long)addr,
+                (unsigned long long)retv, (unsigned long long)(rsp + 8));
+    return 1;
+}
+
 static struct sigaction g_old_segv;
 static volatile u64 g_segv_fixcnt, g_segv_fwdcnt;
 
 static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 {
     static volatile int busy;
+    static volatile u64 g_dheal_cnt;
     ucontext_t *uc = (ucontext_t *)uctx_;
     u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
     u64 addr = (u64)(uintptr_t)info->si_addr;
@@ -1990,28 +2452,120 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 
     if (busy || !page)
         goto fwd;
+    /* derailment heal (runs 118/122/124): a FETCH fault (rip == si_addr)
+     * outside our page = a wild jump/ret.  Wine's handler + the game's
+     * VEH just return and the same rip re-faults forever (~100M/s, one
+     * core pinned — run 124 spun 2^31+ forwards at rip=8).  Simulate a
+     * clean refusal return from the bad call: rip = [rsp], rsp += 8,
+     * rax = STATUS_INVALID_SYSTEM_SERVICE.  rsp climbs monotonically,
+     * so the escape is bounded by the stack; zeroed stack regions pop
+     * through one fault+heal each until live frames appear. */
+    if (rip == addr && rip != 0) {
+        if (derail_heal(uc, rip, addr, "FETCH"))
+            return;
+        goto fwd;
+    }
     /* gate_ptr zero-race (runs 114-117): the game's init zeroes gate_ptr
      * and re-stores it ~6ms later; a gate call inside that window jumps
      * through 0 and faults at rip=0.  The unit's stack is intact (jmp/
      * call pushed nothing or pushed the return address), so replay the
      * intended target — the trampoline — and re-poke the gate ptr.
-     * A zeroed context (rsp bogus, runs 99-101) is NOT this: forward it. */
+     * Run 124: a NULL jump with gate_ptr INTACT is NOT this race (the
+     * REPLAY threw a derailed thread into the trampoline mid-spiral) —
+     * gate_ptr must actually be 0; anything else heals as a refusal
+     * return.  A zeroed context (rsp bogus, runs 99-101) is NOT this:
+     * forward it. */
     if (addr == 0 && rip == 0) {
+        static volatile u64 rip0_seen;
         u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
         if (rsp > 0x10000ULL && rsp < 0x800000000000ULL) {
+            if (__sync_fetch_and_add(&rip0_seen, 1) == 0) {
+                /* FIRST rip=0 fault of the process: pristine snapshot
+                 * before any heal mutates state.  Run-128 shape: rsp
+                 * UNCHANGED (no pushed return -> jmp/ret-shaped, not
+                 * call), [rsp]=0, gate_ptr==0 (REPLAY below only fires
+                 * when gp==0).  Capture regs, gate globals, kuser
+                 * slots, stack -0x400..+0x400 and the full maps — the
+                 * tamper module (0x190cdb2ed family) only exists in
+                 * maps while the response runs.  Syscalls only: no
+                 * malloc in the handler. */
+                int fd = g_segv_fd < 0 ? 2 : g_segv_fd;
+                static const char *gn0[17] = {
+                    "R8","R9","R10","R11","R12","R13","R14","R15",
+                    "RDI","RSI","RBP","RBX","RDX","RAX","RCX","RSP","RIP"};
+                static const u64 gaddrs[6] = {
+                    0x14AE76FE0ULL,          /* gate_ptr */
+                    0x14B319AD8ULL,          /* copy1 SSN table root */
+                    0x14B319ACDULL,          /* tamper byte */
+                    0x14B319B10ULL,          /* builder critical section */
+                    0x7FFE1000ULL,           /* kuser: wine dispatch slot */
+                    0x7FFE0100ULL};          /* kuser: game V3 slot */
+                static const char *gnames[6] = {
+                    "gate_ptr", "root", "tamper", "cs", "k1000", "k0100"};
+                dprintf(fd, "[%d] gate-segv: FIRST rip=0 snapshot rsp=%llx\n",
+                        (int)getpid(), (unsigned long long)rsp);
+                for (int gi = 0; gi < 17; gi++)
+                    dprintf(fd, "  RIP0 %s=%llx\n", gn0[gi],
+                            (unsigned long long)
+                            uc->uc_mcontext.gregs[REG_R8 + gi]);
+                for (int gi = 0; gi < 6; gi++) {
+                    u64 sv = 0;
+                    mem_peek(gaddrs[gi], &sv, 8);
+                    dprintf(fd, "  RIP0 %s=%llx\n", gnames[gi],
+                            (unsigned long long)sv);
+                }
+                {
+                    u8 tb = 0;
+                    mem_peek(0x14B319ACDULL, &tb, 1);
+                    dprintf(fd, "  RIP0 tamper_byte=%x\n", tb);
+                }
+                for (int qi = -128; qi < 128; qi++) {
+                    u64 sv = 0;
+                    mem_peek(rsp + 8 * (u64)qi, &sv, 8);
+                    dprintf(fd, "  RIP0 stk[%+d] %llx = %llx\n", qi * 8,
+                            (unsigned long long)(rsp + 8 * (u64)qi),
+                            (unsigned long long)sv);
+                }
+                {
+                    int mfd = open("/proc/self/maps", O_RDONLY);
+                    if (mfd >= 0) {
+                        static char mbuf[49152];
+                        ssize_t tot = 0, r;
+                        while (tot < (ssize_t)sizeof(mbuf) - 1 &&
+                               (r = read(mfd, mbuf + tot,
+                                         sizeof(mbuf) - 1 - tot)) > 0)
+                            tot += r;
+                        close(mfd);
+                        mbuf[tot > 0 ? tot : 0] = 0;
+                        dprintf(fd, "  RIP0 maps-begin (%zd bytes)\n", tot);
+                        /* one write: dprintf per line would be 145+
+                         * calls; raw write of the whole buffer */
+                        if (tot > 0 && write(fd, mbuf, (size_t)tot) < 0) {
+                            /* maps dump best-effort */
+                        }
+                        dprintf(fd, "  RIP0 maps-end\n");
+                    }
+                }
+            }
+            u64 gp = *(volatile u64 *)GATE_PTR_ADDR;
             busy = 1;
-            *(volatile u64 *)GATE_PTR_ADDR = page + 0x50;
-            uc->uc_mcontext.gregs[REG_RIP] = page + 0x50;
+            if (gp == 0) {
+                *(volatile u64 *)GATE_PTR_ADDR = page + 0x50;
+                uc->uc_mcontext.gregs[REG_RIP] = page + 0x50;
+            }
             busy = 0;
-            {
+            if (gp == 0) {
                 u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
                 if (n < 20 || (n & 1023) == 0)
                     dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
                             "[%d] gate-segv: fix #%llu rip=0 REPLAY->trampoline rsp=%llx\n",
                             (int)getpid(), (unsigned long long)n,
                             (unsigned long long)rsp);
+                return;
             }
-            return;
+            if (derail_heal(uc, rip, addr, "NULLGP"))
+                return;
+            goto fwd;
         }
         goto fwd;
     }
@@ -2091,7 +2645,23 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
     }
 fwd:
     {
+        static volatile u64 s_rip, s_addr, s_run;
         u64 n = __sync_fetch_and_add(&g_segv_fwdcnt, 1);
+        /* stuck-loop detector (run 125: the healed thread escaped into
+         * ntdll.so and data-faulted at the same (rip,addr) 19 billion
+         * times — wine's handler returns, the instruction re-faults).
+         * Any fault that repeats at the SAME (rip,addr) 256+ times in a
+         * row is a derailment in wine code: heal it like a wild jump. */
+        if ((u64)rip == s_rip && (u64)addr == s_addr) {
+            if (++s_run >= 256 && derail_heal(uc, rip, addr, "STUCKFWD")) {
+                s_run = 0;
+                return;
+            }
+        } else {
+            s_rip = rip;
+            s_addr = addr;
+            s_run = 0;
+        }
         /* first 8 + power-of-2 milestones: a silent fwd storm (rip/addr
          * never logged) cost run 115 a full forensic reconstruction */
         if (n < 8 || (n & (n - 1)) == 0) {
@@ -2325,20 +2895,48 @@ static void gate_tripwire_install(void)
      * blocks follow, each ending in its own ALLOW (or I_DENY).  Verified
      * by d2_filter3_test (kill(9) MUST return EPERM, not execute). */
     enum {
-        I_ARCHLD = 0, I_ARCH, I_NRLD,
+        I_ARCHLD = 0, I_ARCH, I_IPLD, I_IPHJ, I_IPLLD, I_IPLOJ, I_IPHIJ,
+        I_NRLD,
         I_PR, I_TK, I_KL, I_RSA, I_SC, I_PIDFD,
         I_PRLD, I_PRJ, I_PR22J, I_PRA, I_PR1LD, I_PR1J, I_PR1A,
         I_TKLD, I_TKJ, I_TKA,
         I_KLLD, I_KLJ, I_KLA,
         I_RSLD, I_RS1J, I_RS0LD, I_RS0J,
         I_PDLD, I_PDJ, I_PDA,
-        I_DENY, I_ALLOW2
+        I_DENY, I_ENOSYS, I_ALLOW2
     };
     struct sock_filter ins[] = {
         [I_ARCHLD] = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                               offsetof(struct seccomp_data, arch)),
         [I_ARCH]   = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64,
                               0, I_ALLOW2 - (I_ARCH + 1)),
+        /* Run 126 root cause: the protector's raw-syscall stubs (e.g.
+         * 0x1480ca6c0) call copy1 -> the lazy table builder -> then issue
+         * a RAW `syscall` with eax = the table's rank index.  Under wine
+         * that number hits the LINUX syscall table: rank 15 = rt_sigreturn
+         * restores garbage registers from the stub's own frame area
+         * (rip=0, rsp near the stack base, RDI=0x200000 R13=0x80 — the
+         * deterministic derailment signature of runs 122/124/125/126),
+         * the thread spins forever and its held critical section freezes
+         * the whole game.  Any raw syscall from game-image code is
+         * therefore returned -ENOSYS: the stub's caller sees a failed
+         * syscall and the context survives.  Wine/lpcemu code has other
+         * ip ranges and is unaffected. */
+        [I_IPLD]   = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data,
+                                       instruction_pointer) + 4),
+        [I_IPHJ]   = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1,
+                              I_IPLLD - (I_IPHJ + 1),
+                              I_NRLD - (I_IPHJ + 1)),
+        [I_IPLLD]  = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                              offsetof(struct seccomp_data,
+                                       instruction_pointer)),
+        [I_IPLOJ]  = BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u,
+                              I_IPHIJ - (I_IPLOJ + 1),
+                              I_NRLD - (I_IPLOJ + 1)),
+        [I_IPHIJ]  = BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x48226000u,
+                              I_NRLD - (I_IPHIJ + 1),
+                              I_ENOSYS - (I_IPHIJ + 1)),
         [I_NRLD]   = BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                               offsetof(struct seccomp_data, nr)),
         [I_PR]     = BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl,
@@ -2396,6 +2994,9 @@ static void gate_tripwire_install(void)
         [I_PDA]    = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         [I_DENY]   = BPF_STMT(BPF_RET | BPF_K,
                               SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        [I_ENOSYS] = BPF_STMT(BPF_RET | BPF_K,
+                              SECCOMP_RET_ERRNO |
+                              (ENOSYS & SECCOMP_RET_DATA)),
         [I_ALLOW2] = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     struct sock_fprog prog = {
@@ -2418,7 +3019,8 @@ static void gate_tripwire_install(void)
     }
     LOGF("sigsys: tripwire armed (ERRNO|EPERM: prctl DUMPABLE(0)/SECCOMP, "
          "seccomp(), pidfd_send_signal(9), kill/tgkill SIGKILL, "
-         "rt_sigaction SIGSYS SET; exit/exit_group ALLOWED)");
+         "rt_sigaction SIGSYS SET; game-image raw syscall -> ENOSYS; "
+         "exit/exit_group ALLOWED)");
     g_tripwire_armed = 1;
 
     /* Runs 93-98 mystery SOLVED (session 19): the deaths were our OWN
@@ -2536,6 +3138,19 @@ static void *gate_preinstall_thread(void *arg)
             gate_tripwire_install();
         }
         gate_segv_reassert();
+        /* the remap-table build and the builder GP NOPs need the game
+         * image FULLY mapped (run 134: seen_mz fired while only the
+         * header page was up — ntdll invisible to the scan, .text zeros)
+         * and MUST be in place before the game's init dispatches its
+         * first unit, so retry them from every beat until they land */
+        if (engine_page && !g_remap_built && !getenv("D2_OLDIDENT")) {
+            if (build_remap_table((u8 *)(uintptr_t)engine_page) == 0)
+                g_remap_built = 1;
+        }
+        if (engine_page && !g_gp_nop_done) {
+            if (builder_gp_nop() == 0)
+                g_gp_nop_done = 1;
+        }
         /* keep the engine pointer installed (cheap, idempotent) and log
          * the game's gate_ptr lifecycle — but NEVER touch gate_ptr itself:
          * overriding it trips the protection's tamper checks (the
@@ -2566,20 +3181,23 @@ static void *gate_preinstall_thread(void *arg)
          * THROUGH the gate dispatch (0x80b19d8 -> copy1 tail -> jmp
          * [gate_ptr]), which NULL-derefs until the init completes — the
          * Windows engine resolves this by pre-installing the gate before
-         * the game runs.  The V3 page fits: first qword hi16 0xca5a
-         * passes the (|0x1725 == 0xd77f) integrity check, +0 entry
-         * un-parks the tail xchg, and remap+thunk dispatch game SSNs.
+         * the game runs.  Aim at the +0 entry: the tail protocol parks
+         * the caller's return into r15 and rets into the stale parked
+         * value (run 136/137: r15 held 0x7ba1a08d00, unmapped garbage =
+         * the rip=0 derailment); the +0 xchg un-parks ([rsp] = return,
+         * r15 = caller's old value), the V3 at +0x16 remaps through
+         * TDT_REMAP, and the dispatcher's ret lands on the unit's
+         * return.  The D2_NOSTATIC magic (c3 90) gives the +0 qword
+         * hi16 0x90c3, which passes the UNPATCHED 0x97e7 integrity
+         * check (|0x1725) our D2_LETALONE runs run under.
          * Only while gate_ptr is 0 — the init's own successful alloc
          * re-points it and from then on the game owns the gate. */
         if (gp == 0 && !getenv("D2_NOGP")) {
-            /* aim gate_ptr at the +0x50 trampoline (call [0x7ffe1000];
-             * ret) — its qword passes the 0xd77f integrity check and the
-             * thunk's shift path matches the trampoline's call ABI */
-            int grv = slot_write(GATE_PTR_ADDR, engine_page + 0x50);
+            int grv = slot_write(GATE_PTR_ADDR, engine_page);
             static int gp_logs;
             if (gp_logs < 3 || (gp_logs++ & 255) == 0)
-                LOGF("gate-preinstall: gate_ptr 0 -> trampoline %lx (rv=%d)",
-                     engine_page + 0x50, grv);
+                LOGF("gate-preinstall: gate_ptr 0 -> V3+0 un-park entry %lx (rv=%d)",
+                     engine_page, grv);
         }
         if (flag == 0) {
             /* the game's init only stores gate_flag after its own gate
@@ -2774,9 +3392,7 @@ static void peb_housekeeping(void)
  * list and the PEB module list every ~2s so the run log shows who
  * registered and which module churns. */
 
-/* fwd: defined with the hook machinery below */
-static void *g_ntdll_base;
-static u64   g_ntdll_end;
+/* ntdll_base/end are defined with the derail-heal helpers above */
 
 static void module_of(u64 va, char *out, size_t n)
 {
@@ -3077,10 +3693,7 @@ static struct syscall_entry g_hooks[] = {
     { "NtProtectVirtualMemory",       0x050, wrap_NtProtectVirtualMemory, 0, 0 },
 };
 
-static void *g_ntdll_base;
-static u64   g_ntdll_end;
-
-static int addr_in_ntdll(u64 v) { return v >= (u64)g_ntdll_base && v < g_ntdll_end; }
+static int addr_in_ntdll(u64 v) { return v >= g_ntdll_base && v < g_ntdll_end; }
 
 static u64 g_fn_array;
 static u64 g_table_addr;
@@ -3271,6 +3884,15 @@ static void hook_all(void)
         u64 data_start = 0, data_end = 0;
         u64 lowest = ~0ULL, highest = 0;
         while (fgets(line, sizeof(line), fm)) {
+            if (strstr(line, "/lpcemu.so")) {
+                u64 a, b; char perms[8];
+                if (sscanf(line, "%lx-%lx %4s", &a, &b, perms) == 3 &&
+                    perms[2] == 'x') {
+                    if (!g_lpbase || a < g_lpbase) g_lpbase = a;
+                    if (b > g_lpend) g_lpend = b;
+                }
+                continue;
+            }
             if (!strstr(line, "/ntdll.so")) continue;
             u64 a, b; char perms[8];
             if (sscanf(line, "%lx-%lx %4s", &a, &b, perms) != 3) continue;
@@ -3280,7 +3902,7 @@ static void hook_all(void)
         }
         fclose(fm);
         if (!data_start) { LOGF("hook: ntdll data not found"); return; }
-        g_ntdll_base = (void *)lowest;
+        g_ntdll_base = lowest;
         g_ntdll_end = highest;
 
         FILE *m = fopen("/proc/self/mem", "rb");
