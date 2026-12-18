@@ -19,7 +19,8 @@ the window thread/other threads idle in wine wait loops.
 
 ## Deployed build (md5 8ce287e6...) — repo lpcemu.so AND
 ## ~/.local/share/bedrock-on-linux/proton/GDK-Proton-xuser/files/lib/lpcemu.so, in sync
-Session 22 changes to lpcemu.c (ALL UNCOMMITTED):
+Session 22 changes to lpcemu.c (COMMITTED 4bca771 + lpcemu.so tracked in
+21de584; upstream merged in ebc34a2; branch == origin/fix/dungeons2-shipping-exe):
 1. **dthunk BADSSN path** (out-of-range garbage-eax gate calls):
    `jae` at stub+0x73 now targets a BADSSN block at stub+0xf0
    (cmp eax,0x10000; jb FWD — plausible win32k SSNs still forward, run-74
@@ -186,7 +187,7 @@ Launch ONLY via tools.process.start background processes. The launcher's
   8ce287e6 (+ derailment snapshots, run 123) — DEPLOYED, in sync with repo.
 - pkill -9 -f "Dungeons-WinGDK" returns -9 (kills own pgrep); rerun and
   verify with ps aux | grep | grep -v grep | wc -l == 0.
-- UNCOMMITTED repo changes: lpcemu.c, d2_combo.py, d2_retry_launch.sh,
-  d2_syscall_gate.py modified; several d2_*.py/c untracked. BEFORE ANY
-  COMMIT: pull the official BedrockOnLinux repo (fork ~79 behind) and ASK
-  the user.
+- COMMITTED: session 22 work in 4bca771 (lpcemu.c BADSSN+STUBHEAL+telemetry,
+  d2 tools, handoff); lpcemu.so tracked in 21de584; upstream official repo
+  merged in ebc34a2. Branch == origin/fix/dungeons2-shipping-exe, pushed.
+  WORKING TREE CLEAN at session end.
