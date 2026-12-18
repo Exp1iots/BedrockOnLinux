@@ -1473,9 +1473,75 @@ static int engine_slot_write(u64 val)
 #define TDT_CONS      0xf00
 #define TDT_CONS_FLAG 0xf80
 #define TDT_CONS_ORIG 0xf88
+/* raw-tail dispatch heal (session 31): the protection's Windows raw-syscall
+ * stubs end in an 18-byte tail `48f71424 4c873c24 0f05 49f7d7 4c873c24 c3`
+ * (notq/xchg/syscall/not/xchg/ret — pure obfuscation + r15 preservation, so
+ * skipping it leaves [rsp]=ret, args 5/6 at +0x28/+0x30 exactly as wine's
+ * dispatcher wants).  Once the SSN tree builds, these tails execute raw
+ * `syscall` with a WINE SSN — which against the Linux table is a completely
+ * different syscall (0x18 = sched_yield: the run-148 register-only spin).
+ * Run 153's manual per-stub patch broke the spin and AllocConsole fired,
+ * but the alloc kept returning c000001c: the dispatcher validates
+ * (ssn & 0xfff) against a limit at tables+0x10 with the tables pointer in
+ * TEB+0x370, and that pointer had been sabotaged (limit 0 rejects every
+ * SSN — a clean c000001c with no fault).  The beat loop now installs a
+ * heal stub on the engine page that verifies TEB+0x370 against the value
+ * derived from the live dispatcher entry (ORIG - 0x40e1c + 0x9c280, both
+ * offsets fixed in this ntdll.so build), repairs it, counts both events,
+ * then jmps [TDT_TAILJMP] — and rewrites every matching raw tail to
+ * `ff 24 25 <abs32>` = jmp qword [engine+TDT_TAILENTRY], a slot holding
+ * the stub's address (7 bytes, self-contained; see tail_scan_patch).
+ * Only r11 + flags are clobbered (both
+ * dead at dispatcher entry); no pushes (the stack layout is ABI).  Stub +
+ * data live in the free 0x80-0x47f window (guard at 0x480, the thunk
+ * installer's memset starts at 0x1000). */
+#define TDT_TAILHEAL 0x100   /* heal stub code (entered via patched tail) */
+#define TDT_TAILPARK 0x178   /* 2-byte spin loop: fatal-fault parking */
+#define TDT_TAILDENY 0x1dc   /* u32: wine SSN of the last tail deny */
+#define TDT_TAILCNT  0x1e0   /* u32: tables-pointer repairs by the stub */
+#define TDT_TAILN    0x1e4   /* u32: dispatches through patched tails */
+#define TDT_TAILEXP  0x1e8   /* u64: expected TEB+0x370 (from ORIG) */
+#define TDT_TAILJMP  0x1f0   /* u64: dispatcher entry (copied from ORIG) */
+#define TDT_TAILENTRY 0x1f8  /* u64: patched-tail target = the heal stub */
+#define TDT_PARKREG  0x200   /* u64[7]: stuck-park snapshot rip/addr/rax/
+                              * rbx/rcx/rdx/rsp (free window to 0x47f) */
+/* Run 154: with the tails patched, the game survived AllocConsole (->1)
+ * but died silently 11.4s later — a SENT SIGSEGV (no dmesg, no wine
+ * unhandled-exception printout, DENYCNT untouched, no NOTERM log), right
+ * after the DHEALW cascade's last heal resumed game code with a corrupt
+ * context.  Wine maps STATUS_ACCESS_VIOLATION terminations to a real
+ * raise(SIGSEGV), so the killer is NtTerminateProcess(self, c0000005) —
+ * and the raw-tail path is the ONE terminate route left unguarded (the
+ * V3 thunk guard covers [0x7ffe1000] entries, D2_NOTERM covers the
+ * fn_array hooks; the tails jmp straight to the dispatcher past both).
+ * Run 155: the first deny attempt read the SSNs from TDT_REMAP — wrong
+ * domain (that table is keyed by ALPHABETICAL EXPORT INDEX, not game
+ * SSN) — read 0xffff and the deny never armed; the game died again.
+ * The tail path carries WINE SSNs (the descrambler's node+0x28); the
+ * wine SSNs are measured from the PE ntdll stubs themselves:
+ * NtTerminateProcess = 0x2c, NtTerminateThread = 0x53 (same values as
+ * the game's 22H2 SSNs and the D2_LPCH_ONLY hook list, by coincidence).
+ * The stub denies NtTerminateProcess(r10=-1) and NtTerminateThread
+ * (r10=-2) with eax=c0000022 + ret, counted in the same TDT_DENYCNT the
+ * watcher already reads.  Wine never calls its own Nt functions through
+ * the protection's stub thicket, so this cannot block legitimate wine
+ * terminates. */
 static volatile int g_thunk_installed;
 static volatile int g_remap_built;   /* true {index -> wine SSN} table in place */
 static volatile int g_gp_nop_done;   /* builder GP1/GP2 stores NOPed */
+static volatile int g_tail_heal;     /* raw-tail heal stub installed */
+static volatile u32 g_tail_patched;  /* raw tails rewritten so far */
+/* Slot addresses (P+10) of every tail we patched.  The patch is a
+ * slot-write then a jmp-write, so a dispatching thread can be caught
+ * between them (run 157): the tripwire ENOSYSes its raw syscall, rcx is
+ * left at P+10 (the syscall's return-address side effect), and the slot
+ * bytes then execute as `add [rcx],al` against the r-x code page — a
+ * SIGSEGV with rip == addr == rcx at a registered slot.  The handler
+ * uses this registry to complete the half-done dance exactly instead of
+ * walking the stack (the walk resumed at rip=1 and cascaded to death). */
+#define TAIL_NSLOT 64
+static volatile u64 g_tail_slot[TAIL_NSLOT];
+static volatile int g_tail_nslot;
 static volatile int g_cons_arm;      /* hook thread wants the console
                                       * trampoline flag set once the engine
                                       * page exists (game process only) */
@@ -2529,6 +2595,23 @@ static int derail_heal(ucontext_t *uc, u64 rip, u64 addr, const char *why)
         if (!retv)
             return 0;
     }
+    if (!heal_live_code(retv)) {
+        /* run 163 safety net: the direct [rsp] return can be garbage
+         * (a saved data slot or an encoded dance half — the runs 153-158
+         * cascade resumed at rip=1 from exactly such a slot).  Refuse to
+         * heal; forward to wine's handler instead.  Walked retv values
+         * already passed this check. */
+        static volatile u64 dreject_cnt;
+        u64 w = __sync_fetch_and_add(&dreject_cnt, 1);
+        if (w < 40 || (w & 8191) == 0)
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-segv: DERAILREJECT #%llu ret=%llx rip=%llx"
+                    " addr=%llx\n",
+                    (int)getpid(), (unsigned long long)w,
+                    (unsigned long long)retv, (unsigned long long)rip,
+                    (unsigned long long)addr);
+        return 0;
+    }
     n = __sync_fetch_and_add(&g_dheal_cnt, 1);
     if (n >= 100000)                 /* runaway guard: let wine crash it */
         return 0;
@@ -2615,6 +2698,217 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 
     if (busy || !page)
         goto fwd;
+    /* tamper-revoked execute (run 159): after the tail patch the
+     * protection revoked exec from the thicket page (rw-p in maps) —
+     * every dispatch into it now fetch-faults at the call target
+     * (0x1480ca69e, the wrapper's call at 0x1480b08f9).  Do NOT
+     * derail-heal these: the heal skips the call, the wrapper converts
+     * the refusal to rax=0 and the alloc retry loop re-calls forever
+     * (the run-159 storm, 8M+ heals, game alive but pinned).  Restore
+     * RWX in place and return with rip untouched: the faulting call
+     * re-executes and the dispatch proceeds normally.  Re-check every
+     * 4096th repeat fault in case the protection re-revokes. */
+    if (rip == addr && rip != 0 &&
+        rip >= 0x140000000ULL && rip < 0x148226000ULL && g_tail_nslot) {
+        static volatile u32 perm_racent[16];
+        static volatile u32 perm_done[16];
+        int mi = -1;
+        for (int ti = 0; ti < g_tail_nslot && ti < 16; ti++) {
+            u64 pg = g_tail_slot[ti] & ~0xfffULL;
+            if (rip >= pg && rip < pg + 0x1000) {
+                mi = ti;
+                break;
+            }
+        }
+        if (mi >= 0) {
+            u32 c = __sync_fetch_and_add(&perm_racent[mi], 1u);
+            if (!perm_done[mi] || (c & 4095u) == 4095u) {
+                u64 va = 0, vb = 0;
+                char perms[8] = { 0 };
+                int found = 0;
+                FILE *f = fopen("/proc/self/maps", "r");
+                if (f) {
+                    char line[512];
+                    while (fgets(line, sizeof(line), f)) {
+                        u64 a, b;
+                        if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) != 3)
+                            continue;
+                        if (rip >= a && rip < b) {
+                            va = a;
+                            vb = b;
+                            found = 1;
+                            break;
+                        }
+                    }
+                    fclose(f);
+                }
+                if (found) {
+                    if (perms[2] != 'x') {
+                        if (mprotect((void *)(uintptr_t)va, vb - va,
+                                     PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                            perm_done[mi] = 1;
+                            {
+                                u64 n = __sync_fetch_and_add(&g_segv_fixcnt,
+                                                             1);
+                                if (n < 20 || (n & 1023) == 0)
+                                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                            "[%d] gate-segv: fix #%llu "
+                                            "TAILPERM rip=%llx vma=%lx-%lx"
+                                            " (%s) -> rwx\n",
+                                            (int)getpid(),
+                                            (unsigned long long)n,
+                                            (unsigned long long)rip,
+                                            (unsigned long long)va,
+                                            (unsigned long long)vb,
+                                            perms);
+                            }
+                            return;      /* re-execute the faulting call */
+                        }
+                    } else {
+                        perm_done[mi] = 1;
+                    }
+                }
+            }
+        }
+    }
+    /* run 164 HEAPHEAL: the protection's allocator (retry loop at
+     * 0x147ebdd44, wrapper 0x1480b08c4) writes its region header at
+     * [base-0x38] BEFORE the reserve; under wine the arena at the game's
+     * randomized base (0xfc79c6c000+) is virgin address space, so the
+     * store faults and the loop can never advance (run 164: one real
+     * Alloc reached wine and returned c000000d — the loop's normal
+     * first-fail — then the NEXT iteration parked at the header store).
+     * Map the missing page RW (or fix a PROT_NONE page) and return: the
+     * store re-executes, the wrapper calls wine, the loop walks forward
+     * (rbx += 0x1001000 per fail) to a 64K-aligned free base within a
+     * handful of faults. */
+    if ((u64)rip == 0x1480b08f3ULL && (u64)rip != (u64)addr &&
+        g_engine_page) {
+        u64 pga = (u64)addr & ~0xfffULL;
+        int mapped = 0, writable = 0;
+        FILE *f = fopen("/proc/self/maps", "r");
+        if (f) {
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                u64 a, b;
+                char perms[8];
+                if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) != 3)
+                    continue;
+                if (pga >= a && pga < b) {
+                    mapped = 1;
+                    writable = (perms[1] == 'w');
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        if (!mapped) {
+            if (mmap((void *)(uintptr_t)pga, 0x1000,
+                     PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                     -1, 0) == (void *)(uintptr_t)pga) {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu HEAPHEAL mmap "
+                            "page %llx (store rip=%llx)\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)pga,
+                            (unsigned long long)rip);
+                return;              /* re-execute the header store */
+            }
+        } else if (!writable) {
+            if (mprotect((void *)(uintptr_t)pga, 0x1000,
+                         PROT_READ | PROT_WRITE) == 0) {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu HEAPHEAL mprotect "
+                            "page %llx rw (store rip=%llx)\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)pga,
+                            (unsigned long long)rip);
+                return;
+            }
+        }
+    }
+    /* tail-patch dance-half (runs 157-160): a thread inside the notq
+     * (P..P+3) when the 7-byte jmp write landed executes P+4.. = the
+     * partial bytes 00 10 (add [rax],dl — rax = the SSN, < 0x1000,
+     * always unmapped) and faults with rip in [P+4, P+8).  State: notq
+     * ran, the xchg did NOT — [rsp] = ~R, the NOT of the real thicket
+     * return (verified: ~rsp[0] = 0x1480b08fe, the alloc wrapper, in
+     * run 157).  The full dance's net effect is exact: rip = ~[rsp],
+     * rsp += 8; rax keeps the pre-syscall SSN path's -ENOSYS fate (the
+     * syscall never ran) and r15 is untouched.  NO walk, NO c000001c:
+     * the walk resumed at rip=1 and its c000001c refusals were dereffed
+     * by the alloc loop — that cascade killed runs 153-157. */
+    if (rip != 0 && rip >= 0x140000000ULL && rip < 0x148226000ULL) {
+        for (int ti = 0; ti < g_tail_nslot; ti++) {
+            u64 S = g_tail_slot[ti];
+            if (rip < S + 4 || rip >= S + 8)
+                continue;
+            u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+            u64 nR = 0;
+            if (rsp <= 0x10000ULL || rsp >= 0x800000000000ULL)
+                break;
+            if (!mem_peek(rsp, &nR, 8))
+                break;
+            u64 R = ~nR;
+            if (R < 0x140000000ULL || R >= 0x148226000ULL)
+                break;               /* ~[rsp] isn't a game return: not ours */
+            if (page) {
+                /* BEST: finish the dance's stack half and enter the
+                 * KUSER THUNK for real — rax = the game's SSN (an
+                 * alphabetical index!) and r10/rdx/r8/r9 are the exact
+                 * entry state, [rsp] = the restored thicket return; the
+                 * thunk remaps the SSN (run 161: index 14 unremapped
+                 * executed the WRONG wine syscall and returned c000000d)
+                 * and tail-jmps to disp, which rets to R.  A thunk
+                 * refusal rets to R with c000001c, which the wrapper's
+                 * js path tolerates. */
+                u64 thunk = *(volatile u64 *)TDT_SLOT;
+                if (thunk && mem_poke(rsp, &R, 8) == 0) {
+                    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)thunk;
+                    {
+                        u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                        if (n < 20 || (n & 1023) == 0)
+                            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                    "[%d] gate-segv: fix #%llu TAILRACE "
+                                    "rip=%llx -> thunk %llx ret=%llx "
+                                    "rsp=%llx rax=%llx\n",
+                                    (int)getpid(), (unsigned long long)n,
+                                    (unsigned long long)rip,
+                                    (unsigned long long)thunk,
+                                    (unsigned long long)R,
+                                    (unsigned long long)rsp,
+                                    (unsigned long long)
+                                    (u64)uc->uc_mcontext.gregs[REG_RAX]);
+                    }
+                    return;
+                }
+            }
+            /* fallback: clean failure — rip = R, rsp += 8, rax = -ENOSYS
+             * (byte-for-byte what an unpatched tail returns; the callers
+             * tolerate it every day) */
+            uc->uc_mcontext.gregs[REG_RAX] = (greg_t)-ENOSYS;
+            uc->uc_mcontext.gregs[REG_RSP] = (greg_t)(rsp + 8);
+            uc->uc_mcontext.gregs[REG_RIP] = (greg_t)R;
+            {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu TAILRACE rip=%llx "
+                            "-> %llx rsp=%llx rax=%llx\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)rip, (unsigned long long)R,
+                            (unsigned long long)(rsp + 8),
+                            (unsigned long long)
+                            (u64)uc->uc_mcontext.gregs[REG_RAX]);
+            }
+            return;
+        }
+    }
     /* derailment heal (runs 118/122/124): a FETCH fault (rip == si_addr)
      * outside our page = a wild jump/ret.  Wine's handler + the game's
      * VEH just return and the same rip re-faults forever (~100M/s, one
@@ -2816,7 +3110,37 @@ fwd:
          * Any fault that repeats at the SAME (rip,addr) 256+ times in a
          * row is a derailment in wine code: heal it like a wild jump. */
         if ((u64)rip == s_rip && (u64)addr == s_addr) {
-            if (++s_run >= 256 && derail_heal(uc, rip, addr, "STUCKFWD")) {
+            if (++s_run >= 65536 && g_engine_page) {
+                /* run 163 safety net: derail_heal has been refusing (or
+                 * its runaway guard tripped) and the same fault keeps
+                 * repeating — park the thread on the engine-page spin
+                 * with a register snapshot, converting any future
+                 * cascade into an observable parked state. */
+                u64 pg = g_engine_page;
+                u64 *pr = (u64 *)(pg + TDT_PARKREG);
+                pr[0] = (u64)rip;  pr[1] = (u64)addr;
+                pr[2] = (u64)uc->uc_mcontext.gregs[REG_RAX];
+                pr[3] = (u64)uc->uc_mcontext.gregs[REG_RBX];
+                pr[4] = (u64)uc->uc_mcontext.gregs[REG_RCX];
+                pr[5] = (u64)uc->uc_mcontext.gregs[REG_RDX];
+                pr[6] = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                s_run = 0;
+                dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                        "[%d] gate-segv: STUCKPARK rip=%llx addr=%llx "
+                        "rax=%llx rbx=%llx rcx=%llx rdx=%llx rsp=%llx "
+                        "-> park %lx\n",
+                        (int)getpid(), (unsigned long long)pr[0],
+                        (unsigned long long)pr[1],
+                        (unsigned long long)pr[2],
+                        (unsigned long long)pr[3],
+                        (unsigned long long)pr[4],
+                        (unsigned long long)pr[5],
+                        (unsigned long long)pr[6],
+                        (unsigned long long)(pg + TDT_TAILPARK));
+                uc->uc_mcontext.gregs[REG_RIP] = pg + TDT_TAILPARK;
+                return;
+            }
+            if (s_run >= 256 && derail_heal(uc, rip, addr, "STUCKFWD")) {
                 s_run = 0;
                 return;
             }
@@ -2861,11 +3185,102 @@ fwd:
         return;
     }
     if (g_old_segv.sa_handler == SIG_DFL || g_old_segv.sa_handler == SIG_IGN) {
+        u64 pg = g_engine_page;
+        if (sig == SIGSEGV && pg && uctx_) {
+            /* run 153: the process died silently 12s after the spin
+             * broke — a fault forwarded with the old handler reset to
+             * SIG_DFL (the same tamper that zeroes the dispatcher save
+             * area).  raise() then kills the whole process with no
+             * dmesg record and no death-path log; the launcher only saw
+             * exit(-11).  Park the faulting thread on the engine-page
+             * spin loop instead: the process survives for forensics and
+             * the beat loop keeps reporting.  A parked thread may hold
+             * locks, but that beats an unobservable death. */
+            u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-segv: FATALFWD park rip=%llx -> %lx "
+                    "(old handler SIG_DFL/IGN)\n",
+                    (int)getpid(), (unsigned long long)rip,
+                    (unsigned long long)(pg + TDT_TAILPARK));
+            uc->uc_mcontext.gregs[REG_RIP] = pg + TDT_TAILPARK;
+            return;
+        }
         signal(sig, SIG_DFL);
         raise(sig);
         return;
     }
     g_old_segv.sa_handler(sig);
+}
+
+/* SIGILL twin for the tail-patch race: with the single e9-rel32 patch,
+ * the only reachable #UD is at P+4 — rel32's top byte (0x27 for the
+ * engine stub), hit by a thread that was inside the notq (P..P+3) when
+ * the write landed.  State: notq ran, xchg did NOT — [rsp] = ~R (the
+ * NOT of the real thicket return), r15 = the thicket's original r15.
+ * The full dance's net effect is exact: rip = ~[rsp], rsp += 8; rax
+ * keeps the tripwire's -ENOSYS and r15 is untouched.  Any other tail
+ * rip is torn-write debris: park the thread on the engine-page spin
+ * (observable, alive) instead of dying by ILL. */
+static struct sigaction g_our_ill, g_old_ill;
+
+static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
+{
+    (void)sig;
+    (void)info;
+    ucontext_t *uc = (ucontext_t *)uctx_;
+    if (!uc)
+        goto fwd;
+    u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    for (int ti = 0; ti < g_tail_nslot; ti++) {
+        u64 S = g_tail_slot[ti];
+        if (rip < S || rip >= S + 8)
+            continue;
+        u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+        u64 nR = 0;
+        if (rip == S + 4 && rsp > 0x10000ULL && rsp < 0x800000000000ULL &&
+            mem_peek(rsp, &nR, 8)) {
+            u64 R = ~nR;
+            if (R >= 0x140000000ULL && R < 0x148226000ULL) {
+                uc->uc_mcontext.gregs[REG_RSP] = (greg_t)(rsp + 8);
+                uc->uc_mcontext.gregs[REG_RIP] = (greg_t)R;
+                {
+                    u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                    if (n < 20 || (n & 1023) == 0)
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "[%d] gate-segv: fix #%llu TAILRACE-ILL "
+                                "rip=%llx -> %llx rsp=%llx rax=%llx\n",
+                                (int)getpid(), (unsigned long long)n,
+                                (unsigned long long)rip,
+                                (unsigned long long)R,
+                                (unsigned long long)(rsp + 8),
+                                (unsigned long long)
+                                (u64)uc->uc_mcontext.gregs[REG_RAX]);
+                }
+                return;
+            }
+        }
+        if (g_tail_heal && g_engine_page) {
+            uc->uc_mcontext.gregs[REG_RIP] =
+                (greg_t)(g_engine_page + TDT_TAILPARK);
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-segv: TAILRACE-ILL park rip=%llx -> %lx\n",
+                    (int)getpid(), (unsigned long long)rip,
+                    (unsigned long long)(g_engine_page + TDT_TAILPARK));
+            return;
+        }
+        break;
+    }
+fwd:
+    if (g_old_ill.sa_flags & SA_SIGINFO) {
+        if (g_old_ill.sa_sigaction)
+            g_old_ill.sa_sigaction(sig, info, uctx_);
+        return;
+    }
+    if (g_old_ill.sa_handler == SIG_DFL || g_old_ill.sa_handler == SIG_IGN) {
+        sigaction(SIGILL, &g_old_ill, NULL);
+        return;                      /* re-executes and dies as before */
+    }
+    g_old_ill.sa_handler(sig);
 }
 
 static struct sigaction g_our_sa;
@@ -2876,6 +3291,15 @@ static struct sigaction g_our_sa;
 static void gate_segv_reassert(void)
 {
     struct sigaction cur;
+    if (g_our_ill.sa_sigaction) {
+        if (sigaction(SIGILL, &g_our_ill, &cur) == 0 &&
+            cur.sa_sigaction != gate_ill_handler) {
+            if (g_old_ill.sa_sigaction != cur.sa_sigaction)
+                LOGF("gate-segv: ill trap (re)armed, old handler %p",
+                     (void *)(uintptr_t)cur.sa_sigaction);
+            g_old_ill = cur;
+        }
+    }
     if (!g_our_sa.sa_sigaction)
         return;
     if (sigaction(SIGSEGV, &g_our_sa, &cur) == 0 &&
@@ -2898,6 +3322,10 @@ static void gate_segv_install(void)
     g_our_sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&g_our_sa.sa_mask);
     g_segv_fd = fileno(g_log);
+    memset(&g_our_ill, 0, sizeof(g_our_ill));
+    g_our_ill.sa_sigaction = gate_ill_handler;
+    g_our_ill.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&g_our_ill.sa_mask);
     gate_segv_reassert();
 }
 
@@ -3200,6 +3628,240 @@ static void gate_tripwire_install(void)
     }
 }
 
+/* ---- raw-tail dispatch heal (session 31) ----
+ * See the TDT_TAIL* defines for the mechanism.  tail_heal_install writes
+ * the engine-page stub once (entered by patched tails; ends in
+ * jmp [TDT_TAILJMP]); tail_scan_patch rescans the game's two r-x spans for
+ * unpatched 18-byte raw tails and rewrites them.  Ciphertext pages can't
+ * false-positive (the scan is an exact 18-byte match); a re-encrypted page
+ * erases the patch, the rescan finds the original pattern again and
+ * re-patches — self-correcting. */
+static void tail_heal_install(u8 *pg)
+{
+    u64 page = (u64)(uintptr_t)pg;
+    u64 disp = *(volatile u64 *)(pg + TDT_ORIG);
+    u64 exp = disp - 0x40e1cULL + 0x9c280ULL;   /* ntdll.so syscall tables */
+    /* wine SSNs of NtTerminateProcess/NtTerminateThread, measured from
+     * the PE ntdll stubs (see the TDT_TAILDENY note).  The tail path
+     * carries WINE SSNs (the descrambler's node+0x28). */
+    u32 term_ssn = 0x2c, thrd_ssn = 0x53;
+    *(volatile u64 *)(pg + TDT_TAILEXP) = exp;
+    *(volatile u64 *)(pg + TDT_TAILJMP) = disp;
+    /* patched tails enter here (TDT_TAILENTRY), NOT the kuser thunk:
+     * the tail's rax is a live WINE SSN (run 163: the alloc storm's
+     * Alloc-shaped args sit at DIAG[0x18]=ssn, nothing at DIAG[123]=the
+     * alphabetical index; REMAP[123]=0x18 is the canary that fixes the
+     * SSN table's domain) — the thunk's game-branch would remap it as
+     * an index and refuse (run 162: 6.7B refusals, ok=0).  The stub
+     * keeps the terminate guard, the counters and the tables check. */
+    *(volatile u64 *)(pg + TDT_TAILENTRY) = page + TDT_TAILHEAL;
+    *(volatile u32 *)(pg + TDT_TAILCNT) = 0;
+    *(volatile u32 *)(pg + TDT_TAILN) = 0;
+    pg[TDT_TAILPARK] = 0xEB;                    /* park: jmp $ */
+    pg[TDT_TAILPARK + 1] = 0xFE;
+    u8 *c = pg + TDT_TAILHEAL;
+    int n = 0;
+    c[n++] = 0x41; c[n++] = 0x89; c[n++] = 0xC3;          /* mov r11d,eax */
+    int cmpT = n; n += 5;                                 /* cmp eax,term */
+    int jeT = n;  n += 2;                                 /* je .term */
+    int cmpH = n; n += 5;                                 /* cmp eax,thrd */
+    int jeH = n;  n += 2;                                 /* je .thrd */
+    int tbl = n;
+    c[n++] = 0x65; c[n++] = 0x4C; c[n++] = 0x8B; c[n++] = 0x1C; c[n++] = 0x25;
+    { u32 d = 0x370; memcpy(c + n, &d, 4); } n += 4;      /* r11 = gs:[0x370] */
+    c[n++] = 0x48; c[n++] = 0x8B; c[n++] = 0x0C; c[n++] = 0x25;
+    { u32 a = (u32)(page + TDT_TAILEXP); memcpy(c + n, &a, 4); } n += 4;
+    c[n++] = 0x4C; c[n++] = 0x39; c[n++] = 0xD9;          /* cmp rcx, r11 */
+    int jeC = n; n += 2;                                  /* je .count */
+    c[n++] = 0x65; c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x0C; c[n++] = 0x25;
+    { u32 d = 0x370; memcpy(c + n, &d, 4); } n += 4;      /* gs:[0x370] = rcx */
+    c[n++] = 0xF0; c[n++] = 0xFF; c[n++] = 0x04; c[n++] = 0x25;
+    { u32 a = (u32)(page + TDT_TAILCNT); memcpy(c + n, &a, 4); } n += 4;
+    int count = n;                                        /* .count: */
+    /* run 165: Alloc base align.  The commit loop's base is fine-grained
+     * (0x...038) and its walk step (0x1001000) never changes the low 12
+     * bits, so the raw syscall can NEVER see a 64K-aligned base and the
+     * loop mathematically cannot converge.  The wrapper adapts to the
+     * OUT base (rax = [local] on success), so rounding *rdx down to the
+     * 64K granularity is invisible to the game and gives wine a legal
+     * request.  eax==0x18 only (NtAllocateVirtualMemory); rdx=Base* per
+     * the ABI (DIAGRDX[0x18] confirmed).  Clobbers r11 only (dead at
+     * dispatcher entry). */
+    int algn = n;
+    c[n++] = 0x3D;                                        /* cmp eax,0x18 */
+    { u32 v = 0x18; memcpy(c + n, &v, 4); } n += 4;
+    int jneA = n; n += 2;                                 /* jne .adone */
+    c[n++] = 0x48; c[n++] = 0x85; c[n++] = 0xD2;          /* test rdx,rdx */
+    int jzA1 = n; n += 2;                                 /* jz .adone */
+    c[n++] = 0x4C; c[n++] = 0x8B; c[n++] = 0x1A;          /* mov r11,[rdx] */
+    c[n++] = 0x4D; c[n++] = 0x85; c[n++] = 0xDB;          /* test r11,r11 */
+    int jzA2 = n; n += 2;                                 /* jz .adone */
+    c[n++] = 0x49; c[n++] = 0x81; c[n++] = 0xE3;          /* and r11,0xffff */
+    { u32 v = 0xFFFF; memcpy(c + n, &v, 4); } n += 4;
+    int jzA3 = n; n += 2;                                 /* jz .adone */
+    c[n++] = 0x4C; c[n++] = 0x8B; c[n++] = 0x1A;          /* mov r11,[rdx] */
+    c[n++] = 0x49; c[n++] = 0x81; c[n++] = 0xE3;          /* and r11,~0xffff */
+    { u32 v = 0xFFFF0000; memcpy(c + n, &v, 4); } n += 4; /* (sign-extends) */
+    c[n++] = 0x48; c[n++] = 0x89; c[n++] = 0x1A;          /* mov [rdx],r11 */
+    int adone = n;                                        /* .adone: */
+    c[n++] = 0xF0; c[n++] = 0xFF; c[n++] = 0x04; c[n++] = 0x25;
+    { u32 a = (u32)(page + TDT_TAILN); memcpy(c + n, &a, 4); } n += 4;
+    c[n++] = 0xFF; c[n++] = 0x24; c[n++] = 0x25;
+    { u32 a = (u32)(page + TDT_TAILJMP); memcpy(c + n, &a, 4); } n += 4;
+    int term = n;                                         /* .term: */
+    c[n++] = 0x49; c[n++] = 0x83; c[n++] = 0xFA; c[n++] = 0xFF;  /* cmp r10,-1 */
+    int jeD1 = n; n += 2;                                 /* je .deny */
+    int jb1 = n;  n += 2;                                 /* jmp .tbl */
+    int thrd = n;                                         /* .thrd: */
+    c[n++] = 0x49; c[n++] = 0x83; c[n++] = 0xFA; c[n++] = 0xFE;  /* cmp r10,-2 */
+    int jeD2 = n; n += 2;                                 /* je .deny */
+    int jb2 = n;  n += 2;                                 /* jmp .tbl */
+    int deny = n;                                         /* .deny: */
+    c[n++] = 0x89; c[n++] = 0x04; c[n++] = 0x25;
+    { u32 a = (u32)(page + TDT_TAILDENY); memcpy(c + n, &a, 4); } n += 4;
+    c[n++] = 0xF0; c[n++] = 0xFF; c[n++] = 0x04; c[n++] = 0x25;
+    { u32 a = (u32)(page + TDT_DENYCNT); memcpy(c + n, &a, 4); } n += 4;
+    c[n++] = 0xB8; c[n++] = 0x22; c[n++] = 0x00; c[n++] = 0x00; c[n++] = 0xC0;
+    c[n++] = 0xC3;                                        /* mov eax,c0000022; ret */
+    { u32 v = term_ssn; memcpy(c + cmpT + 1, &v, 4); }
+    { u32 v = thrd_ssn; memcpy(c + cmpH + 1, &v, 4); }
+    /* run 163: the cmp OPCODES were never written — the reserved byte
+     * stayed 0x00, decoding `00 2c 00` = add [rax+rax],ch (rax=SSN) ->
+     * fault at addr=0x30, 66.5M STUBHEAL heals.  The stub sat unentered
+     * (tails -> thunk) until the TAILENTRY reroute. */
+    c[cmpT] = 0x3D;                             /* cmp eax, imm32 */
+    c[cmpH] = 0x3D;
+    c[jeT]  = 0x74; c[jeT + 1]  = (u8)(term - (jeT + 2));
+    c[jeH]  = 0x74; c[jeH + 1]  = (u8)(thrd - (jeH + 2));
+    c[jeC]  = 0x74; c[jeC + 1]  = (u8)(count - (jeC + 2));
+    c[jeD1] = 0x74; c[jeD1 + 1] = (u8)(deny - (jeD1 + 2));
+    c[jeD2] = 0x74; c[jeD2 + 1] = (u8)(deny - (jeD2 + 2));
+    c[jb1] = 0xEB; c[jb1 + 1] = (u8)(tbl - (jb1 + 2));
+    c[jb2] = 0xEB; c[jb2 + 1] = (u8)(tbl - (jb2 + 2));
+    c[jneA] = 0x75; c[jneA + 1] = (u8)(adone - (jneA + 2));
+    c[jzA1] = 0x74; c[jzA1 + 1] = (u8)(adone - (jzA1 + 2));
+    c[jzA2] = 0x74; c[jzA2 + 1] = (u8)(adone - (jzA2 + 2));
+    c[jzA3] = 0x74; c[jzA3 + 1] = (u8)(adone - (jzA3 + 2));
+    if (n != 0x96) {
+        LOGF("tail-heal: stub build len %d unexpected", n);
+        return;
+    }
+    LOGF("tail-heal: stub %lx len=%d exp=%lx disp=%lx park=%lx "
+         "deny=%x/%x", page + TDT_TAILHEAL, n, exp, disp,
+         page + TDT_TAILPARK, term_ssn, thrd_ssn);
+    g_tail_heal = 1;
+}
+
+static void tail_scan_patch(u64 page)
+{
+    static int scans;
+    /* ~1s cadence at the 5ms beat: new stubs surface as the protection
+     * decrypts them for execution; 8MB per second is invisible next to
+     * the DLSNAP scans */
+    if ((scans++ % 200) != 0)
+        return;
+    static const u8 pat[18] = {
+        0x48, 0xF7, 0x14, 0x24,          /* notq (%rsp) */
+        0x4C, 0x87, 0x3C, 0x24,          /* xchg %r15,(%rsp) */
+        0x0F, 0x05,                      /* syscall */
+        0x49, 0xF7, 0xD7,                /* not %r15 */
+        0x4C, 0x87, 0x3C, 0x24,          /* xchg %r15,(%rsp) */
+        0xC3,                            /* ret */
+    };
+    static const u64 spans[2][2] = {
+        { 0x140001000ULL, 0x148072000ULL },
+        { 0x148073000ULL, 0x148226000ULL },
+    };
+    int fd = open("/proc/self/mem", O_RDONLY);
+    if (fd < 0)
+        return;
+    u8 buf[0x1020];                      /* page + 32B of the next page */
+    int found = 0, did = 0;
+    for (int s = 0; s < 2 && did < 8; s++) {
+        for (u64 a = spans[s][0]; a + 18 <= spans[s][1] && did < 8; a += 0x1000) {
+            ssize_t n = pread(fd, buf, sizeof(buf), (off_t)a);
+            if (n < 18)
+                continue;                /* EIO (ciphertext-held) page */
+            for (ssize_t o = 0; o + 18 <= n; o++) {
+                if (memcmp(buf + o, pat, 18) != 0)
+                    continue;
+                found++;
+                u64 P = a + (u64)o;
+                if (buf[o] == 0xFF && buf[o + 1] == 0x24 && buf[o + 2] == 0x25)
+                    continue;            /* already patched */
+                {
+                    /* record BEFORE the write: the TAILPERM restore keys
+                     * off these pages (run 160) */
+                    int known = 0;
+                    for (int ti = 0; ti < g_tail_nslot; ti++)
+                        if (g_tail_slot[ti] == P) { known = 1; break; }
+                    if (!known && g_tail_nslot < TAIL_NSLOT)
+                        g_tail_slot[g_tail_nslot++] = P;
+                }
+                /* ONE self-contained 7-byte write: ff 24 25 <abs32> =
+                 * jmp qword [engine+TDT_TAILENTRY], whose value is the
+                 * TAIL HEAL STUB (tail_heal_install).  The stub is
+                 * mandatory, not the kuser thunk: the tail's rax is a
+                 * live WINE SSN (run 163: Alloc-shaped args at
+                 * DIAG[0x18], none at DIAG[123]=the alpha index — the
+                 * run-161 "index 14" reading was wrong), and the
+                 * thunk's game-branch remaps game-classified rax
+                 * through TDT_REMAP — REMAP[0x18]=0xffff (export 24 is
+                 * not a syscall) -> refused -> run 162's 6.7B refusal
+                 * storm at 16.6M/s with ok=0.  The stub checks r10 for
+                 * the terminate sentinels (-1 proc, -2 thread), repairs
+                 * the TEB+0x370 tables pointer when it drifted, counts,
+                 * and jmps [TDT_TAILJMP] = the real dispatcher with
+                 * rax/r10/rdx/r8/r9 and [rsp] untouched; args 5/6 sit
+                 * at [rsp+0x28]/[rsp+0x30] exactly as the dispatcher
+                 * wants, and [rsp] is the REAL thicket return (the
+                 * dance's notq is what we replaced, so nothing is
+                 * encoded).  Bytes P+7..P+17 keep the ORIGINAL dance: a
+                 * thread already past the write completes the tail
+                 * cleanly (raw syscall -> tripwire ENOSYS -> not/xchg/
+                 * ret).  A thread inside the notq (P..P+3) when the
+                 * write lands executes P+4.. = 01 00 70 = add [rax],eax
+                 * (rax = the SSN, < 0x1000, always unmapped) -> SEGV,
+                 * healed by the dance-half rule in
+                 * gate_segv_handler.  NO slot bytes ever exist in the
+                 * instruction stream.  (A plain e9 rel32 cannot reach:
+                 * the engine page is 3.6GB below the image, rel32 spans
+                 * +-2GB.) */
+                {
+                    u64 tgt = page + TDT_TAILENTRY;
+                    u8 ins[7] = { 0xFF, 0x24, 0x25, (u8)tgt,
+                                  (u8)(tgt >> 8), (u8)(tgt >> 16),
+                                  (u8)(tgt >> 24) };
+                    if (mem_poke(P, ins, 7) != 0)
+                        continue;
+                    u8 vb[7] = { 0 };
+                    if (!mem_peek(P, vb, 7) || memcmp(vb, ins, 7) != 0) {
+                        LOGF("tail-heal: patch @%lx verify failed "
+                             "(%02x%02x%02x%02x%02x%02x%02x)",
+                             P, vb[0], vb[1], vb[2], vb[3], vb[4],
+                             vb[5], vb[6]);
+                        continue;
+                    }
+                }
+                did++;
+                g_tail_patched++;
+                if (g_tail_patched <= 12 || (g_tail_patched & 63) == 0)
+                    LOGF("tail-heal: patched #%u @%lx -> heal stub",
+                         g_tail_patched, P);
+            }
+        }
+    }
+    close(fd);
+    if (found || did) {
+        u32 tn = *(volatile u32 *)(page + TDT_TAILN);
+        u32 tc = *(volatile u32 *)(page + TDT_TAILCNT);
+        LOGF("tail-scan #%d: found=%d patched_now=%d total=%u disp=%u "
+             "tblheal=%u taildeny=%u", scans, found, did,
+             g_tail_patched, tn, tc,
+             *(volatile u32 *)(page + TDT_TAILDENY));
+    }
+}
+
 static void *gate_sigsys_rearm_thread(void *arg)
 {
     (void)arg;
@@ -3313,6 +3975,21 @@ static void *gate_preinstall_thread(void *arg)
         if (engine_page && !g_gp_nop_done) {
             if (builder_gp_nop() == 0)
                 g_gp_nop_done = 1;
+        }
+        /* raw-tail dispatch heal (session 31): game process only, and
+         * only once the dthunk has recorded the live dispatcher entry in
+         * TDT_ORIG (the heal stub's expected-tables value derives from
+         * it).  Gated on g_game_image so decoy wine processes never
+         * patch anything.  D2_NOTAIL disables. */
+        if (engine_page && g_game_image && g_thunk_installed &&
+            !getenv("D2_NOTAIL")) {
+            if (!g_tail_heal) {
+                u64 orig = *(volatile u64 *)(engine_page + TDT_ORIG);
+                if (orig)
+                    tail_heal_install((u8 *)(uintptr_t)engine_page);
+            }
+            if (g_tail_heal)
+                tail_scan_patch(engine_page);
         }
         /* keep the engine pointer installed (cheap, idempotent) and log
          * the game's gate_ptr lifecycle — but NEVER touch gate_ptr itself:
