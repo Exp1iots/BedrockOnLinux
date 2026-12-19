@@ -1730,7 +1730,22 @@ static int install_dispatcher_thunk(u8 *pg)
                                                  faults/s at addr=ssn) */
             0x90, 0x90, 0x90, 0x90, 0x90,
             0x90,
-            0x3D, 0, 0x01, 0, 0,              /* 0xf0 BADSSN: cmp eax,0x10000 */
+            0x3D, 0, 0, 0x01, 0,              /* 0xf0 BADSSN: cmp eax,0x10000
+                                                 (run 246 lab: the immediate was
+                                                 mis-encoded 0x100 — 0,0x01,0,0 —
+                                                 so every game-origin SSN
+                                                 >= 0x800 hit the refuse path
+                                                 with c000001c; win32u 0x15cb
+                                                 among them, BADSSN=41, and the
+                                                 DRM answered with its 100000-
+                                                 attempt self-destruct sweep.
+                                                 With 0x10000, 0x800..0xffff
+                                                 reaches FWD and wine's
+                                                 dispatcher routes 0x1000-0x1fff
+                                                 through the win32u table
+                                                 (TEB+0x370 tables, selector
+                                                 (ssn>>8)&0x30); live limit
+                                                 0x604 > 0x5cb.) */
             0x72, 0xCA,                       /* 0xf5 jb FWD (plausible win32k) */
             0xF0, 0x48, 0xFF, 0x05, 0, 0, 0, 0,/* 0xf7 lock inc qword [rip+BADSSNCNT] */
             0x48, 0x8B, 0x44, 0x24, 0x08,     /* 0xff mov rax,[rsp+8] (game caller ret;
