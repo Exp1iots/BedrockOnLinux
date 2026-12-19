@@ -1069,7 +1069,17 @@ static volatile int g_console_open_logged;  /* one-shot: a console-name
  * the console the game's CRT demands at startup. */
 static void try_early_console(void)
 {
-    if (getenv("D2_NOCONSOLE")) return;
+    /* D2_NOCONSALLOC: run 260/261 — after the fail-gate patch unblocks
+     * the CRT console spin, the FIRST ntdll-origin dispatch belongs to
+     * the DRM init's dat-open tail, not the console task (run 260: first
+     * d4 GATESKIPMISS #0 within 1ms of the AllocConsole log line; run
+     * 261: derailed with the \??\...Splitmap-Shipping.dat chunk as r10).
+     * The re-entrant AllocConsole inside that window corrupts the dat
+     * open that feeds trap registration.  This gate suspends console
+     * allocation entirely; the CRT console task survives via the patched
+     * fail gate.  Revisit for the console milestone once the dat open
+     * and registration are proven. */
+    if (getenv("D2_NOCONSOLE") || getenv("D2_NOCONSALLOC")) return;
     int expected = -1;
     if (!__atomic_compare_exchange_n(&g_console_alloc, &expected, -2, 0,
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
@@ -1365,19 +1375,53 @@ static int mem_poke(u64 addr, const void *buf, size_t len)
 #define ENGINE_SLOT     0x7ffe0100ULL
 static volatile u64 g_engine_page;   /* page base; 0 = not installed */
 
+/* Protection of the region containing addr, from /proc/self/maps, as a
+ * PROT_* bitset (-1 if unknown).  Used by slot_write to restore the EXEC
+ * bit its escalation strips: the console-task fail-gate patch at
+ * 0x148072178 lives on a game code page (0x148072000) that the DRM's
+ * unpacker maps r-x; mprotect-RW left it rw-p and the re-running CRT
+ * console path died on the now-non-exec page (run 260: FWD/STUCKPARK
+ * rip=14807257c right after the state-var reset). */
+static int maps_prot_of(u64 addr)
+{
+    char line[512];
+    FILE *f = fopen("/proc/self/maps", "r");
+    int got = -1;
+    if (!f) return -1;
+    while (fgets(line, sizeof(line), f)) {
+        u64 a, b; char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) != 3) continue;
+        if (addr < a || addr >= b) continue;
+        got = 0;
+        if (strchr(perms, 'r')) got |= PROT_READ;
+        if (strchr(perms, 'w')) got |= PROT_WRITE;
+        if (strchr(perms, 'x')) got |= PROT_EXEC;
+        break;
+    }
+    fclose(f);
+    return got;
+}
+
 static int slot_write(u64 addr, u64 val)
 {
     volatile u64 *p = (volatile u64 *)(uintptr_t)addr;
     /* 1. direct (SIGSEGV-guarded: r--s shared page faults -> -1) */
     if (direct_poke(addr, &val, 8) == 0 && *p == val) return 0;
-    /* 2. mprotect + direct */
-    if (mprotect((void *)(uintptr_t)(addr & ~0xfffULL), 0x1000,
+    /* 2. mprotect + direct (restore EXEC afterwards when the original
+     * region had it; non-exec originals — the r--s KUSD engine slot,
+     * game data — keep today's leave-RW behavior: lpcemu threads hold
+     * raw pointers into the engine page) */
+    u64 base = addr & ~0xfffULL;
+    int orig_prot = maps_prot_of(addr);
+    if (mprotect((void *)(uintptr_t)base, 0x1000,
                  PROT_READ | PROT_WRITE) == 0) {
-        if (direct_poke(addr, &val, 8) == 0 && *p == val) return 0;
+        int ok = direct_poke(addr, &val, 8) == 0 && *p == val;
+        if (orig_prot > 0 && (orig_prot & PROT_EXEC))
+            mprotect((void *)(uintptr_t)base, 0x1000, orig_prot);
+        if (ok) return 0;
     }
     /* 3. MAP_FIXED private replacement, contents preserved */
     u8 saved[0x1000];
-    u64 base = addr & ~0xfffULL;
     if (direct_peek(base, saved, sizeof(saved)) != 0) return -1;
     if (mmap((void *)(uintptr_t)base, 0x1000,
              PROT_READ | PROT_WRITE,
@@ -1385,8 +1429,12 @@ static int slot_write(u64 addr, u64 val)
         return -1;
     memcpy((void *)(uintptr_t)base, saved, sizeof(saved));
     *(volatile u64 *)(uintptr_t)addr = val;
-    if (*(volatile u64 *)(uintptr_t)addr == val) return 0;
-    return -1;
+    {
+        int ok = (*(volatile u64 *)(uintptr_t)addr == val);
+        if (orig_prot > 0 && (orig_prot & PROT_EXEC))
+            mprotect((void *)(uintptr_t)base, 0x1000, orig_prot);
+        return ok ? 0 : -1;
+    }
 }
 
 static int engine_slot_write(u64 val)
@@ -1455,10 +1503,26 @@ static int engine_slot_write(u64 val)
 #define TDT_DIAGFAIL 0x3000  /* u32[2048]: .fail entries per index */
 #define TDT_DIAGRCX  0x5000  /* u64[2048]: last rcx per index */
 #define TDT_DIAGRDX  0x9000  /* u64[2048]: last rdx per index */
-#define TDT_REMAP    0xd000  /* u16[2048]: alphabetical export index -> live wine SSN */
-#define TDT_ZERO     0xe000  /* 8KB zero region: the SPINOK bt reads here for
+#define TDT_REMAP    0xd000  /* u16[2048]: alphabetical export index -> live wine SSN
+                              * (kuser-thunk .shift domain — the init's direct
+                              * gate calls dispatch wine-alpha indices, run 133
+                              * canary REMAP[123]=0x18) */
+#define TDT_REMAP2   0xf000  /* u16[2048]: GAME service index -> live wine SSN.
+                              * The ENGINE tail's table (session 43): the DRM
+                              * trampolines pass their cookie-tree val (0..258,
+                              * the game's OWN 259-name list — game 25 =
+                              * NtQueryInformationProcess by ABI, NOT wine alpha
+                              * idx 25 = a non-stub export) in eax; the old
+                              * wine-alpha table at +0x21 read 0xffff for every
+                              * tree val <= 108 -> the desc query failed every
+                              * run -> registration built nothing -> the d4 deny
+                              * storm.  Unknown services stay 0xffff -> the tail
+                              * errors with 0xc000001c (loud, never a wrong
+                              * syscall). */
+#define TDT_ZERO     0xe000  /* 4KB zero region: the SPINOK bt reads here for
                               * indexes >= 512 (bit offset is unbounded in bt
-                              * [abs],r11d and used to run into TDT slots) */
+                              * [abs],r11d and used to run into TDT slots);
+                              * REMAP2 took the second half (0xf000) */
 /* console-arm trampoline (session 30): the game's CRT console task spins
  * forever in CreateFileW(L"\\.\CONOUT$") because the detached game process
  * owns no console, and kernel32 resolves CONIN$/CONOUT$ inside its own
@@ -2240,21 +2304,24 @@ static int g_gate_remap = 1;   /* D2_NOREMAP=1 disables the SSN remap */
 static const u32 PARK_XCHG = 0x243C874CU;            /* 4c 87 3c 24 */
 static const u64 NOP8 = 0x9090909090909090ULL;
 
-/* ---- true game remap table (run 133/27 root cause) ---------------- *
- * The game's init walks wine's PE ntdll export table, inserts every
- * named export into a std::map keyed by name, then an in-order walk
- * stores the walk counter at tree node+0x28 — the units dispatch with
- * that ALPHABETICAL INDEX in eax, not a Windows SSN.  Parse the same PE
- * here (the engine lives in the game process; direct reads see exactly
- * what the game's builder sees) and store each export's live wine stub
- * SSN (mov r10,rcx; mov eax,N) at TDT_REMAP[index].  AddressOfNames is
- * sorted alphabetically, so its index IS the walk counter; the
- * NtAllocateVirtualMemory canary (idx 123 -> 0x18, frozen run 133)
- * verifies the layout assumption at runtime.
- * Returns 0 when the table is built, -1 when the image wasn't ready
- * (call again from the next beat — run 134: seen_mz can fire while only
- * the exe header page is mapped, with the PE ntdll not yet visible and
- * .text reading as zeros).  Failure logs are throttled (1st + 64th). */
+/* ---- engine remap tables (run 133/27 + session 43 correction) ------ *
+ * TWO dispatch dialects, two tables:
+ *  - kuser thunk (TDT_CODE, .shift): the init's direct gate calls carry
+ *    WINE-ALPHABETICAL export indices (run 133 canary: NtAllocateVirtual
+ *    Memory idx 123 -> stub ssn 0x18).  TDT_REMAP maps that domain.
+ *  - engine tail (stub+0x16, entered via [gate_ptr]=engine page): the DRM
+ *    trampolines carry their cookie-tree vals — the game's OWN service
+ *    indices over a private 259-name list (session 43: tree val 25 =
+ *    NtQueryInformationProcess by ABI, while wine-alpha idx 25 is a
+ *    non-syscall export; the 27-record name array beside the tree is the
+ *    init's export cache, not the service list).  TDT_REMAP2 maps that
+ *    domain; ABI-seeded services only, rest 0xffff -> 0xc000001c.
+ * build_remap_table() parses the same PE the game's builder sees (the
+ * engine lives in the game process) and fills both.  Returns 0 when the
+ * tables are built, -1 when the image wasn't ready (call again from the
+ * next beat — run 134: seen_mz can fire while only the exe header page is
+ * mapped, with the PE ntdll not yet visible and .text reading as zeros).
+ * Failure logs are throttled (1st + 64th). */
 static int g_remap_failures;
 static int build_remap_table(u8 *pg)
 {
@@ -2319,6 +2386,8 @@ static int build_remap_table(u8 *pg)
     u32 cap = nnames < 2048 ? nnames : 2048;
     int mapped = 0, nav_idx = -1;
     u32 nav_ssn = 0xffff;
+    struct { char name[40]; u16 ssn; } nstab[512];
+    u32 nn = 0;
     for (u32 i = 0; i < cap; i++) {
         u32 name_rva, frva;
         u16 ordv;
@@ -2334,7 +2403,15 @@ static int build_remap_table(u8 *pg)
                     stub[2] == 0xd1 && stub[3] == 0xb8) {
                     u32 ssn;
                     memcpy(&ssn, stub + 4, 4);
-                    if (ssn < 0x8000) { rt[i] = (u16)ssn; mapped++; }
+                    if (ssn < 0x8000) {
+                        rt[i] = (u16)ssn; mapped++;
+                        if (nn < 512) {
+                            snprintf(nstab[nn].name, sizeof(nstab[nn].name),
+                                     "%s", (const char *)(img + name_rva));
+                            nstab[nn].ssn = (u16)ssn;
+                            nn++;
+                        }
+                    }
                 }
             }
             if (strcmp((const char *)(img + name_rva),
@@ -2348,6 +2425,64 @@ static int build_remap_table(u8 *pg)
          base, nnames, mapped, nav_idx, nav_ssn,
          (nav_idx == 123 && nav_ssn != 0xffff) ? "" :
          "  (LAYOUT UNEXPECTED — expect idx 123, stub ssn 0x18)");
+
+    /* ENGINE tail table (TDT_REMAP2): {game service index -> wine SSN}.
+     * The DRM's 52 trampolines (session 43 live scan, run 262) carry
+     * per-site obfuscated keys; the cookie tree (259 nodes, vals 0..258
+     * dense) returns the game's OWN service index — an alphabetical walk
+     * over the game's private 259-name list, NOT wine's export table and
+     * NOT the 27-record export cache at treeobj+0x28.  Only ABI-identified
+     * services are seeded; everything else stays 0xffff so an unknown
+     * dispatch errors loudly instead of executing a wrong syscall.
+     * Extend via D2_REMAP2="val=NtName,val=NtName,...". */
+    {
+        static const struct { u16 val; const char *name; } seed[] = {
+            { 25, "NtQueryInformationProcess" },  /* desc query 0x1480aef30 */
+            { 63, "NtReadVirtualMemory" },        /* PEB/Ldr walker 0x1480d9572 */
+            { 54, "NtQuerySystemInformation" },   /* SystemModuleInformation walk */
+            { 17, "NtQueryInformationFile" },     /* classes 5/4/14 */
+            { 39, "NtSetInformationFile" },       /* FilePositionInformation */
+        };
+        u16 *rt2 = (u16 *)(pg + TDT_REMAP2);
+        for (int i = 0; i < 2048; i++)
+            rt2[i] = 0xffff;
+        int seeded = 0;
+        for (size_t s = 0; s < sizeof(seed)/sizeof(seed[0]); s++) {
+            for (u32 j = 0; j < nn; j++) {
+                if (strcmp(nstab[j].name, seed[s].name) == 0) {
+                    rt2[seed[s].val] = nstab[j].ssn;
+                    seeded++;
+                    break;
+                }
+            }
+        }
+        const char *ext = getenv("D2_REMAP2");
+        int envn = 0;
+        if (ext && ext[0]) {
+            char sbuf[256];
+            snprintf(sbuf, sizeof(sbuf), "%s", ext);
+            for (char *tok = strtok(sbuf, ","); tok && envn < 32;
+                 tok = strtok(NULL, ",")) {
+                char *eq = strchr(tok, '=');
+                if (!eq) continue;
+                *eq = 0;
+                u32 v = (u32)strtoul(tok, NULL, 0);
+                if (v >= 2048) continue;
+                for (u32 j = 0; j < nn; j++) {
+                    if (strcmp(nstab[j].name, eq + 1) == 0) {
+                        rt2[v] = nstab[j].ssn;
+                        envn++;
+                        LOGF("remap2: env seed val=%u -> %s (ssn %#x)",
+                             v, eq + 1, nstab[j].ssn);
+                        break;
+                    }
+                }
+            }
+        }
+        LOGF("remap2: game-domain table seeded %d/%zu ABI services%s "
+             "(val 25 -> %#x)", seeded, sizeof(seed)/sizeof(seed[0]),
+             envn ? " +env" : "", rt2[25]);
+    }
     return 0;
 }
 
@@ -2440,7 +2575,12 @@ static u64 install_engine(void)
     }
     u8 magic_b6 = getenv("D2_NOSTATIC") ? 0xC3 : 0x7F;
     u8 magic_b7 = getenv("D2_NOSTATIC") ? 0x90 : 0xC3;
-    u32 taddr = (u32)(u64)pg + TDT_REMAP;
+    /* The stub's movzx disp32 (stub+0x21) is the ENGINE tail's table: the
+     * DRM trampolines arrive here with eax = cookie-tree val (game service
+     * index, 0..258) — build_remap_table() fills TDT_REMAP2 with the
+     * {game val -> live wine SSN} map.  The kuser thunk keeps its own
+     * TDT_REMAP (wine-alpha domain, run 133 canary). */
+    u32 taddr = (u32)(u64)pg + TDT_REMAP2;
     memcpy(pg, GATE_STUB_V3, sizeof(GATE_STUB_V3));
     pg[6] = magic_b6; pg[7] = magic_b7;
     memcpy(pg + 0x21, &taddr, 4);          /* movzx table imm32 */
@@ -2456,6 +2596,15 @@ static u64 install_engine(void)
         u16 *rt = (u16 *)(pg + TDT_REMAP);
         for (int i = 0; i < 2048; i++)
             rt[i] = (u16)i;
+    }
+    /* ENGINE tail table starts DENIED: until build_remap_table() lands,
+     * every DRM trampoline dispatch errors with 0xc000001c instead of
+     * dispatching a wrong syscall (identity here would pass tree vals to
+     * wine's dispatcher as raw SSNs). */
+    {
+        u16 *rt2 = (u16 *)(pg + TDT_REMAP2);
+        for (int i = 0; i < 2048; i++)
+            rt2[i] = 0xffff;
     }
     /* Gate trampoline at +0x50: the exact bytes the game's own init
      * writes into its gate page.  Its first qword hi16 is 0xc37f and
