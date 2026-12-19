@@ -2736,6 +2736,197 @@ static void vehd_resolve(void);
 static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
                         u64 info0, u64 info1);
 
+/* ---- DRM VEH tracer (session 38/39) ----
+ * STORM MODEL (proven from run 251's wine +seh log, 100001 identical
+ * cycles): the DRM's trap-pipeline function at ~0x147e8c0e4 (an RWX-
+ * alloc/init op chain: edx=0x1000 MEM_COMMIT, r8d=0x40 PAGE_EXECUTE_
+ * READWRITE, r9=&out) reaches the d4 trap at 0x147e8c130.  GATESKIP
+ * declines it (its 15-byte window is traps + 0f85 jnes, no 48 89/8b —
+ * GATESKIPMISS #0.. rip=147e8c130 op=d4), the #UD chains to wine's
+ * dispatcher, the VEH 0x147ec0058 returns 0 (ContinueSearch), the SEH
+ * walk calls every frame handler (returns of 1 do NOT stop this wine
+ * build's walk) and ends at the base frame's ntdll __C_specific_handler
+ * (0x46290) which calls kernelbase.UnhandledExceptionFilter and, on a
+ * >0 verdict, NtTerminateProcess((HANDLE)-1, c000001d).  The thunk's
+ * 2c/2d guard DENIES that terminate (DENYCNT saturation, DL ring
+ * ssn=0x2c caller ntdll 0x462d5), the walk returns 0, NtContinue(ctx,
+ * FALSE) re-executes the trap — loop.  The "trap cascade thread" and
+ * the "deny storm thread" are one thread; delivery exceptions never
+ * reach wine's dispatcher (gate_ill_handler consumes them), so the
+ * VEH calls ARE the storm, not the deliveries.
+ * The VEH body (entry 0x147ec0058 -> jmp 0x147ec7c00, VMP-mutated —
+ * session 37's 0x147ec3c00 was an arithmetic slip: 0x147ec005d +
+ * 0x7ba3 = 0x147ec7c00) declines with the SAME input context every
+ * iteration (rip/rsp/regs byte-identical in the +seh dumps), so its
+ * decline check is a state/cookie check, not a decode of varying data.
+ * Plan: on the FIRST game-image #UD set TF in the LIVE sigcontext only
+ * (after vehd_deliver's final eflags mask — the Windows context record
+ * keeps clean native eflags) and single-step EVERYTHING from the
+ * sigreturn (KiUserExceptionDispatcher -> dispatch_exception -> the
+ * +seh dump_context (~30K steps — budgeted) -> the VEH call -> the VMP
+ * body -> the decline) into a wrapping ring, dumped on: VEH-window
+ * entry (marker), VEH-window exit (16384 consecutive outside steps),
+ * return to the trap rip, or a 1M-step cap.  Run 251 traced only 32K
+ * steps: the cap (2*16384) was smaller than one dump_context — the VEH
+ * was never reached; ring 65536 + cap 1M fixes the budget. */
+#define VEH_ENTRY  0x147ec0058ULL
+#define VEH_BODY   0x147ec7c00ULL
+#define VEH_WIN    0x8000ULL
+#define VEH_RINGN  65536             /* power of two */
+#define VEH_CAP    0x100000ULL       /* 1M steps backstop */
+static volatile int g_vehtc_state;   /* 0 idle, 1 armed, 2 tracing, 3 done */
+static volatile u64 g_vehtc_steps;
+static volatile int g_vehtc_out;
+static volatile int g_vehtc_entered;
+static u64 g_vehtc_traprip;
+static u64 g_vehtc_rsp;
+static u64 g_vehtc_ring[VEH_RINGN][6];
+static struct sigaction g_our_trap, g_old_trap;
+
+static void vehtc_arm(u64 rip)
+{
+    static int env_ok = -1;
+    if (env_ok < 0)
+        env_ok = getenv("D2_VEHTRACE") != NULL;
+    if (!env_ok || g_vehtc_state)
+        return;
+    {
+        u8 ent[5] = { 0 };
+        u64 tgt;
+        if (!mem_peek(VEH_ENTRY, ent, 5) || ent[0] != 0xe9) {
+            LOGF("vehtc: entry bytes changed (%02x) — not arming",
+                 ent[0]);
+            g_vehtc_state = 3;
+            return;
+        }
+        memcpy(&tgt, ent + 1, 4);
+        tgt = VEH_ENTRY + 5 + (u64)(s32)(u32)tgt;
+        if (tgt != VEH_BODY) {
+            LOGF("vehtc: entry jmp target %llx != body %llx — not arming",
+                 (unsigned long long)tgt,
+                 (unsigned long long)VEH_BODY);
+            g_vehtc_state = 3;
+            return;
+        }
+    }
+    g_vehtc_traprip = rip;
+    g_vehtc_state = 1;
+    LOGF("vehtc: TF armed traprip=%llx (entry %llx -> body %llx)",
+         (unsigned long long)rip,
+         (unsigned long long)VEH_ENTRY,
+         (unsigned long long)VEH_BODY);
+}
+
+static void gate_trap_handler(int sig, siginfo_t *info, void *uctx_)
+{
+    (void)sig;
+    (void)info;
+    ucontext_t *uc = (ucontext_t *)uctx_;
+    u64 rip, rsp;
+    if (!uc)
+        return;
+    rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+    if (g_vehtc_state == 1) {
+        /* first single-step after the delivery's sigreturn: the
+         * stepped thread is the one whose rsp is near the delivery
+         * frame; anything else is a foreign trap */
+        if (rsp < g_vehtc_rsp - 0x4000ULL ||
+            rsp > g_vehtc_rsp + 0x4000ULL) {
+            uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+            goto chain;
+        }
+        g_vehtc_steps = 0;
+        g_vehtc_out = 0;
+        g_vehtc_entered = 0;
+        g_vehtc_state = 2;
+        LOGF("vehtc: TRACE START rip=%llx rsp=%llx (traprip=%llx)",
+             (unsigned long long)rip, (unsigned long long)rsp,
+             (unsigned long long)g_vehtc_traprip);
+    } else if (g_vehtc_state != 2) {
+        /* stray single-step or int3 outside a trace: clear TF so a
+         * leftover flag cannot trap-loop, then chain to wine */
+        uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+    chain:
+        if (g_old_trap.sa_flags & SA_SIGINFO) {
+            if (g_old_trap.sa_sigaction)
+                g_old_trap.sa_sigaction(sig, info, uctx_);
+            return;
+        }
+        if (g_old_trap.sa_handler == SIG_DFL ||
+            g_old_trap.sa_handler == SIG_IGN) {
+            sigaction(SIGTRAP, &g_old_trap, NULL);
+            return;
+        }
+        g_old_trap.sa_handler(sig);
+        return;
+    }
+    {
+        u64 n = g_vehtc_steps++;
+        u64 *e = g_vehtc_ring[n & (VEH_RINGN - 1)];
+        int stop = 0;
+        const char *why = "cap";
+        e[0] = rip;
+        e[1] = (u64)uc->uc_mcontext.gregs[REG_RAX];
+        e[2] = (u64)uc->uc_mcontext.gregs[REG_RBX];
+        e[3] = (u64)uc->uc_mcontext.gregs[REG_RCX];
+        e[4] = (u64)uc->uc_mcontext.gregs[REG_RDX];
+        e[5] = rsp;
+        {
+            int inwin = (rip == VEH_ENTRY) ||
+                        (rip >= VEH_BODY && rip < VEH_BODY + VEH_WIN);
+            if (inwin) {
+                if (!g_vehtc_entered) {
+                    g_vehtc_entered = 1;
+                    LOGF("vehtc: VEH ENTER step=%llu rip=%llx rbx=%llx "
+                         "rsp=%llx",
+                         (unsigned long long)n,
+                         (unsigned long long)rip,
+                         (unsigned long long)e[2],
+                         (unsigned long long)rsp);
+                }
+                g_vehtc_out = 0;
+            } else if (g_vehtc_entered && ++g_vehtc_out > 16384) {
+                stop = 1;
+                why = "veh-exit";
+            }
+        }
+        if (!stop && g_vehtc_traprip && rip == g_vehtc_traprip) {
+            stop = 1;
+            why = "trap-rip";
+        }
+        if (!stop && n >= VEH_CAP)
+            stop = 1;                /* ring holds the last VEH_RINGN */
+        if (stop) {
+            uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+            g_vehtc_state = 3;
+            {
+                u64 total = g_vehtc_steps;
+                u64 start = total > VEH_RINGN ? total - VEH_RINGN : 0;
+                for (u64 i = start; i < total; i++) {
+                    u64 *r = g_vehtc_ring[i & (VEH_RINGN - 1)];
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] vehtc: S%llu rip=%llx rax=%llx rbx=%llx "
+                            "rcx=%llx rdx=%llx rsp=%llx\n",
+                            (int)getpid(), (unsigned long long)i,
+                            (unsigned long long)r[0],
+                            (unsigned long long)r[1],
+                            (unsigned long long)r[2],
+                            (unsigned long long)r[3],
+                            (unsigned long long)r[4],
+                            (unsigned long long)r[5]);
+                }
+                dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                        "[%d] vehtc: TRACE END why=%s steps=%llu rip=%llx\n",
+                        (int)getpid(), why, (unsigned long long)total,
+                        (unsigned long long)rip);
+            }
+            return;
+        }
+        uc->uc_mcontext.gregs[REG_EFL] |= (greg_t)0x100;
+    }
+}
+
 static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 {
     static volatile int busy;
@@ -3678,6 +3869,9 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
     ctx->r14 = g[REG_R14];   ctx->r15 = g[REG_R15];
     ctx->rip = g[REG_RIP];
     ctx->eflags = (u32)g[REG_EFL];
+    if (g_vehtc_state == 1)
+        g_vehtc_rsp = grsp;      /* D2_VEHTRACE: the delivery rsp the
+                                  * trace's rsp gate checks against */
     {
         u64 csf = (u64)g[REG_CSGSFS];
         ctx->cs = csf & 0xffff;
@@ -3741,6 +3935,13 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
      * these on the sigcontext, the delivered ctx keeps the raw EFlags
      * so NtContinue gives the game its own TF back for VMP traps). */
     uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)(0x100 | 0x400 | 0x40000);
+    if (g_vehtc_state == 1) {
+        /* D2_VEHTRACE: TF in the LIVE sigcontext ONLY, set after the
+         * mask above (the VMP-trap TF restore must not reach the VEH):
+         * the Windows context record the VEH inspects keeps the clean
+         * native eflags; stepping starts at the sigreturn. */
+        uc->uc_mcontext.gregs[REG_EFL] |= (greg_t)0x100;
+    }
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)fr;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)g_kued;
     return 1;
@@ -3864,6 +4065,8 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
                 }
             }
         }
+        vehtc_arm(rip);              /* D2_VEHTRACE: arm the live-TF
+                                      * trace before the first delivery */
         if (!g_kued)
             vehd_resolve();
         if (vehd_deliver(uc, rip, 0xc000001d, 0, 0, 0))
@@ -3942,6 +4145,17 @@ static void gate_segv_reassert(void)
             g_old_ill = cur;
         }
     }
+    if (g_our_trap.sa_sigaction) {
+        struct sigaction curt;
+        if (sigaction(SIGTRAP, &g_our_trap, &curt) == 0 &&
+            curt.sa_sigaction != gate_trap_handler) {
+            if (g_old_trap.sa_sigaction != curt.sa_sigaction &&
+                (curt.sa_sigaction || curt.sa_handler))
+                LOGF("gate-segv: trap trap (re)armed, old handler %p",
+                     (void *)(uintptr_t)curt.sa_sigaction);
+            g_old_trap = curt;
+        }
+    }
     if (!g_our_sa.sa_sigaction)
         return;
     if (sigaction(SIGSEGV, &g_our_sa, &cur) == 0 &&
@@ -3968,6 +4182,10 @@ static void gate_segv_install(void)
     g_our_ill.sa_sigaction = gate_ill_handler;
     g_our_ill.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&g_our_ill.sa_mask);
+    memset(&g_our_trap, 0, sizeof(g_our_trap));
+    g_our_trap.sa_sigaction = gate_trap_handler;
+    g_our_trap.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&g_our_trap.sa_mask);
     g_novehdeliv = getenv("D2_NOVEHDELIV") != NULL;
     gate_segv_reassert();
 }
