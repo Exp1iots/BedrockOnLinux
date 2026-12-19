@@ -2737,17 +2737,19 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
     if (g_kued && rip >= g_kued && rip < g_kued + 0x100) {
         static volatile u64 kuedran_segv;
         u64 n = __sync_fetch_and_add(&kuedran_segv, 1);
-        u64 krsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
-        u64 ra = 0;
-        mem_peek(krsp, &ra, 8);
-        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
-                "[%d] gate-segv: KUEDRAN #%llu segv rip=%llx rsp=%llx "
-                "[rsp]=%llx addr=%llx err=%llx\n",
-                (int)getpid(), (unsigned long long)n,
-                (unsigned long long)rip, (unsigned long long)krsp,
-                (unsigned long long)ra, (unsigned long long)addr,
-                (unsigned long long)
-                (u64)uc->uc_mcontext.gregs[REG_ERR]);
+        if (n < 20 || (n & 1023) == 0) {
+            u64 krsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+            u64 ra = 0;
+            mem_peek(krsp, &ra, 8);
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-segv: KUEDRAN #%llu segv rip=%llx rsp=%llx "
+                    "[rsp]=%llx addr=%llx err=%llx\n",
+                    (int)getpid(), (unsigned long long)n,
+                    (unsigned long long)rip, (unsigned long long)krsp,
+                    (unsigned long long)ra, (unsigned long long)addr,
+                    (unsigned long long)
+                    (u64)uc->uc_mcontext.gregs[REG_ERR]);
+        }
     }
 
     if (busy || !page)
@@ -3725,15 +3727,17 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
     if (g_kued && rip >= g_kued && rip < g_kued + 0x100) {
         static volatile u64 kuedran_ill;
         u64 n = __sync_fetch_and_add(&kuedran_ill, 1);
-        u64 krsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
-        u64 ra = 0;
-        mem_peek(krsp, &ra, 8);
-        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
-                "[%d] gate-ill: KUEDRAN #%llu ill rip=%llx rsp=%llx "
-                "[rsp]=%llx\n",
-                (int)getpid(), (unsigned long long)n,
-                (unsigned long long)rip, (unsigned long long)krsp,
-                (unsigned long long)ra);
+        if (n < 20 || (n & 1023) == 0) {
+            u64 krsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+            u64 ra = 0;
+            mem_peek(krsp, &ra, 8);
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-ill: KUEDRAN #%llu ill rip=%llx rsp=%llx "
+                    "[rsp]=%llx\n",
+                    (int)getpid(), (unsigned long long)n,
+                    (unsigned long long)rip, (unsigned long long)krsp,
+                    (unsigned long long)ra);
+        }
     }
     if (rip >= 0x140000000ULL && rip < 0x148226000ULL &&
         !g_novehdeliv) {
