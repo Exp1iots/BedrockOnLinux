@@ -2817,6 +2817,12 @@ static void vehtc_arm(u64 rip)
          (unsigned long long)VEH_BODY);
 }
 
+/* regtc (defined below gate_trap_handler): the registration-flow tracer
+ * dispatches from the top of both signal handlers */
+static volatile int g_regtc_state;     /* 0 off, 1 guarded, 2 tracing, 3 done */
+static void regt_step(ucontext_t *uc);
+static int regt_segv(ucontext_t *uc, siginfo_t *info);
+
 static void gate_trap_handler(int sig, siginfo_t *info, void *uctx_)
 {
     (void)sig;
@@ -2827,6 +2833,10 @@ static void gate_trap_handler(int sig, siginfo_t *info, void *uctx_)
         return;
     rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
     rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+    if (g_regtc_state == 2) {
+        regt_step(uc);           /* consumes: TF re-set or cleared inside */
+        return;
+    }
     if (g_vehtc_state == 1) {
         /* first single-step after the delivery's sigreturn: the
          * stepped thread is the one whose rsp is near the delivery
@@ -2927,6 +2937,538 @@ static void gate_trap_handler(int sig, siginfo_t *info, void *uctx_)
     }
 }
 
+/* ---- regtc: init registration-flow tracer (D2_REGTRACE=1) ----
+ * The op tables are empty because the init's trap registration
+ * (0x147ebf4c9-0x147ebf5f8) never executed at all — map8b0 (written
+ * unconditionally by the block's prologue via 0x147ebfc00) is still the
+ * bare self-linked sentinel in the live lab.  This tracer exec-strips
+ * the three pages the init's back half lives in (mprotect PROT_READ:
+ * data reads and CRC scans still work, the first instruction fetch
+ * faults), then single-steps the flow from the first fault through a
+ * chain of stop landmarks, dumping a register ring and probe lines per
+ * segment.  Captures chain: on each stop the pages are re-stripped so
+ * the next fault starts the next segment, up to REGT_MAXCAP segments. */
+#define REGT_PG1  0x147ebd000ULL   /* decision cascade + module walk 1 */
+#define REGT_PG2  0x147ebe000ULL   /* string chain, module walk 2, mid */
+#define REGT_PG3  0x147ebf000ULL   /* registration block + tails */
+static const u64 regt_pages[3] = { REGT_PG1, REGT_PG2, REGT_PG3 };
+static volatile int g_regtc_consumed;  /* per-page bit: never re-strip */
+static volatile int g_regtc_caps;
+static volatile int g_regtc_pending;   /* per-page bit: passthrough re-strip */
+#define REGT_MAXCAP 20
+#define REGT_RINGN  16384            /* power of two */
+#define REGT_CAP    500000
+static u64 g_regtc_ring[REGT_RINGN][16];
+static u64 g_regtc_steps;
+static __thread sigjmp_buf g_regtc_env;
+static volatile __thread int g_regtc_readguard;
+
+/* EIO-proof read: the game's file-backed pages fail /proc/self/mem from
+ * inside the process, so read through the MMU under a SIGSEGV guard
+ * (gate_segv_handler longjmps on g_regtc_readguard). */
+static int regt_peek(u64 addr, void *buf, size_t len)
+{
+    int ok;
+    g_regtc_readguard = 1;
+    if (sigsetjmp(g_regtc_env, 1) == 0) {
+        memcpy(buf, (const void *)(uintptr_t)addr, len);
+        ok = 1;
+    } else {
+        ok = 0;
+    }
+    g_regtc_readguard = 0;
+    return ok;
+}
+
+/* ---- regt-prefill: fix the empty module-directory buffer (session 40) ----
+ * Root cause of the empty op tables: the DRM init's "get own module
+ * directory" getter (0x147ecf8d4, buffer 0x14b314e30; sibling getter
+ * 0x147ecf9b4, buffer 0x14b315630) fills its buffer with
+ * 0x1480b0020(-1, ImageBase, buf, 0x400) when empty, then truncates at
+ * the last backslash.  Under wine that fill call fails, wcsrchr finds
+ * no backslash, and the fallback stores a single L'\\' (live-verified
+ * in pid 100036: [0x14b314e30] == L"\\").  Directory "\\" -> the
+ * Splitmap-Shipping.dat lookup path is garbage -> the table never
+ * loads -> the registration block never runs -> every d4 declines
+ * (100001x c000001d storm).  The getter SKIPS its fill when the buffer
+ * is already non-empty, so pre-filling it with the real exe path makes
+ * wcsrchr+truncate produce the correct directory.  Plain data write to
+ * rw image data — no code patches, no page-protection changes. */
+#define PREFILL_BUF_MAIN 0x14b314e30ULL
+#define PREFILL_BUF_SIB  0x14b315630ULL
+#define PREFILL_BUFB     0x400          /* wchar slots per buffer */
+
+static int regt_poke(u64 addr, const void *buf, size_t len)
+{
+    int ok;
+    g_regtc_readguard = 1;
+    if (sigsetjmp(g_regtc_env, 1) == 0) {
+        memcpy((void *)(uintptr_t)addr, buf, len);
+        ok = 1;
+    } else {
+        ok = 0;
+    }
+    g_regtc_readguard = 0;
+    return ok;
+}
+
+static char g_prefill_path[512];        /* ascii exe path */
+static volatile int g_prefill_done;
+
+static void regt_prefill_dir(void)
+{
+    if (g_prefill_done || getenv("D2_NOPREFILL"))
+        return;
+
+    /* locate the exe path once */
+    if (!g_prefill_path[0]) {
+        const char *envp = getenv("D2_EXEPATH");
+        if (envp && envp[0]) {
+            snprintf(g_prefill_path, sizeof(g_prefill_path), "%s", envp);
+        } else {
+            /* the game's own cmdline keeps the NT-style argv[0] wine
+             * received: "\??\Z:\home\...\Dungeons-WinGDK-Shipping.exe" */
+            char cl[4096];
+            int fd = open("/proc/self/cmdline", O_RDONLY);
+            ssize_t n = fd >= 0 ? read(fd, cl, sizeof(cl) - 1) : -1;
+            if (fd >= 0)
+                close(fd);
+            if (n > 0) {
+                cl[n] = 0;
+                char *best = NULL;
+                for (char *p = cl; p < cl + n; p += strlen(p) + 1) {
+                    size_t L = strlen(p);
+                    if (L >= 4 && !strcasecmp(p + L - 4, ".exe"))
+                        best = p;      /* keep the last exe-looking token */
+                }
+                if (best) {
+                    if (!strncasecmp(best, "\\??\\", 4))
+                        best += 4;
+                    snprintf(g_prefill_path, sizeof(g_prefill_path),
+                             "%s", best);
+                }
+            }
+        }
+        if (!g_prefill_path[0]) {
+            snprintf(g_prefill_path, sizeof(g_prefill_path),
+                     "Z:\\home\\marley\\.local\\share\\bedrock-on-linux\\"
+                     "games\\dungeons2\\current\\Dungeons\\Binaries\\WinGDK\\"
+                     "Dungeons-WinGDK-Shipping.exe");
+        }
+        LOGF("regt-prefill: exe path '%s'", g_prefill_path);
+    }
+
+    /* state gate: act only while the buffer is empty or holds the
+     * 1-char fallback; leave anything real alone */
+    u16 cur[4] = { 0xffff, 0xffff, 0xffff, 0xffff };
+    if (!regt_peek(PREFILL_BUF_MAIN, cur, sizeof(cur)))
+        return;                        /* data not mapped yet */
+    int empty = (cur[0] == 0);
+    int fallback = (cur[0] == 0x5c && cur[1] == 0);
+    if (!empty && !fallback)
+        return;
+
+    /* ascii -> utf16le */
+    u16 w[PREFILL_BUFB];
+    size_t n = strlen(g_prefill_path);
+    if (n >= PREFILL_BUFB - 1)
+        return;
+    for (size_t i = 0; i <= n; i++)
+        w[i] = (u16)(u8)g_prefill_path[i];
+
+    int ok1 = regt_poke(PREFILL_BUF_MAIN, w, (n + 1) * 2);
+    int ok2 = regt_poke(PREFILL_BUF_SIB, w, (n + 1) * 2);
+    u16 chk[2] = { 0xffff, 0xffff };
+    int vok = ok1 && regt_peek(PREFILL_BUF_MAIN, chk, sizeof(chk)) &&
+              chk[0] == w[0] && chk[1] == w[1];
+    LOGF("regt-prefill: state=%s main=%d sib=%d verify=%d first=%04x "
+         "n=%zu", empty ? "empty" : "fallback", ok1, ok2, vok,
+         (unsigned)chk[0], n);
+    if (ok1 && ok2 && vok)
+        g_prefill_done = 1;
+}
+
+static int regt_fd(void)
+{
+    return g_segv_fd < 0 ? 2 : g_segv_fd;
+}
+
+static void regt_globals(const char *tag)
+{
+    int fd = regt_fd();
+    u64 f0 = 0, f8 = 0, b0 = 0, b8 = 0, c0 = 0, dat = 0, s60 = 0;
+    u8 stbyte = 0xff;
+    u64 o60 = 0, o68 = 0, o70 = 0;
+    regt_peek(0x14b3128f0, &f0, 8);
+    regt_peek(0x14b3128f8, &f8, 8);
+    regt_peek(0x14b3128b0, &b0, 8);
+    regt_peek(0x14b3128b8, &b8, 8);
+    regt_peek(0x14b3128c0, &c0, 8);
+    regt_peek(0x14b312440, &dat, 8);
+    regt_peek(0x14b312860, &s60, 8);
+    if (s60) regt_peek(s60, &stbyte, 1);
+    regt_peek(0x14b312960, &o60, 8);
+    regt_peek(0x14b312968, &o68, 8);
+    regt_peek(0x14b312970, &o70, 8);
+    dprintf(fd, "[%d] regt: G %s desc=%llx/%llx map8b0=%llx opmap8b8=%llx "
+                "set8c0=%llx dat12440=%llx state860=%llx(%02x) "
+                "o12960=%llx/%llx/%llx\n",
+            (int)getpid(), tag,
+            (unsigned long long)f0, (unsigned long long)f8,
+            (unsigned long long)b0, (unsigned long long)b8,
+            (unsigned long long)c0, (unsigned long long)dat,
+            (unsigned long long)s60, stbyte,
+            (unsigned long long)o60, (unsigned long long)o68,
+            (unsigned long long)o70);
+}
+
+static void regt_dump_ws(u64 p, const char *tag)
+{
+    int fd = regt_fd();
+    u16 buf[40];
+    char out[81];
+    size_t i, n = 0;
+    if (!p || !regt_peek(p, buf, sizeof(buf))) {
+        dprintf(fd, "[%d] regt: WS %s @%llx unreadable\n",
+                (int)getpid(), tag, (unsigned long long)p);
+        return;
+    }
+    for (i = 0; i < 39; i++) {
+        if (buf[i] == 0) break;
+        out[n++] = (buf[i] >= 0x20 && buf[i] < 0x7f) ? (char)buf[i] : '?';
+    }
+    out[n] = 0;
+    dprintf(fd, "[%d] regt: WS %s @%llx len~%zu '%s'\n",
+            (int)getpid(), tag, (unsigned long long)p, n, out);
+}
+
+static void regt_hex(u64 addr, size_t len, const char *tag)
+{
+    int fd = regt_fd();
+    u8 buf[0x140];
+    if (len > sizeof(buf)) len = sizeof(buf);
+    if (!addr || !regt_peek(addr, buf, len)) {
+        dprintf(fd, "[%d] regt: HEX %s @%llx unreadable\n",
+                (int)getpid(), tag, (unsigned long long)addr);
+        return;
+    }
+    dprintf(fd, "[%d] regt: HEX %s @%llx ", (int)getpid(), tag,
+            (unsigned long long)addr);
+    for (size_t i = 0; i < len; i++)
+        dprintf(fd, "%02x", buf[i]);
+    dprintf(fd, "\n");
+}
+
+/* probe lines at known rips while stepping; 1 = logged */
+static int regt_probe(ucontext_t *uc, u64 rip)
+{
+    greg_t *gr = uc->uc_mcontext.gregs;
+    int fd = regt_fd();
+    switch (rip) {
+    case 0x147ebd9e7:
+        dprintf(fd, "[%d] regt: P1 apiset-result al=%02x\n",
+                (int)getpid(), (unsigned)(gr[REG_RAX] & 0xff));
+        return 1;
+    case 0x147ebd9fc: {
+        u64 s60 = 0;
+        u8 stbyte = 0xff;
+        regt_peek(0x14b312860, &s60, 8);
+        if (s60) regt_peek(s60, &stbyte, 1);
+        dprintf(fd, "[%d] regt: P2 state-check byte=%02x (jne->%s)\n",
+                (int)getpid(), stbyte, stbyte ? "0x147ebda51" : "win7");
+        return 1;
+    }
+    case 0x147ebe043:
+        dprintf(fd, "[%d] regt: P3 lookup2-result al=%02x rcx=%llx\n",
+                (int)getpid(), (unsigned)(gr[REG_RAX] & 0xff),
+                (unsigned long long)gr[REG_RCX]);
+        regt_dump_ws(gr[REG_RCX], "lookup2-name");
+        return 1;
+    case 0x147ebe0b6:
+        dprintf(fd, "[%d] regt: P4 lookup3-result rax=%llx rdx=%llx\n",
+                (int)getpid(), (unsigned long long)gr[REG_RAX],
+                (unsigned long long)gr[REG_RDX]);
+        regt_dump_ws(gr[REG_RDX], "lookup3-name");
+        return 1;
+    case 0x147ebe0bf:
+        dprintf(fd, "[%d] regt: P5 lookup3-FAILED fallback-path\n",
+                (int)getpid());
+        return 1;
+    case 0x147ebe337:
+        dprintf(fd, "[%d] regt: P6 modwalk-out q=%llx\n",
+                (int)getpid(), (unsigned long long)gr[REG_RDI]);
+        return 1;
+    case 0x147ebe340:
+        dprintf(fd, "[%d] regt: P7 modwalk-out d=%llx\n",
+                (int)getpid(), (unsigned long long)gr[REG_RDX]);
+        return 1;
+    case 0x147ebf4c9: {
+        u64 tbl = 0, r8v = 0, r120 = 0, r128 = 0, r130 = 0;
+        u8 r138 = 0;
+        dprintf(fd, "[%d] regt: P8 REG-BLOCK rsi=%llx rdi=%llx\n",
+                (int)getpid(), (unsigned long long)gr[REG_RSI],
+                (unsigned long long)gr[REG_RDI]);
+        regt_peek(gr[REG_RBP] + 0x1b0, &tbl, 8);
+        regt_peek(gr[REG_RSI] + 0x8, &r8v, 8);
+        regt_peek(gr[REG_RSI] + 0x120, &r120, 8);
+        regt_peek(gr[REG_RSI] + 0x128, &r128, 8);
+        regt_peek(gr[REG_RSI] + 0x130, &r130, 8);
+        regt_peek(gr[REG_RSI] + 0x138, &r138, 1);
+        dprintf(fd, "[%d] regt: P8 tblbase=%llx rec8=%llx rec120=%llx "
+                    "rec128=%llx rec130=%llx rec138=%02x\n",
+                (int)getpid(), (unsigned long long)tbl,
+                (unsigned long long)r8v, (unsigned long long)r120,
+                (unsigned long long)r128, (unsigned long long)r130, r138);
+        regt_hex(gr[REG_RSI], 0x140, "record");
+        return 1;
+    }
+    case 0x147ebf545: {
+        u64 val = 0;
+        regt_peek(gr[REG_RBX], &val, 8);
+        dprintf(fd, "[%d] regt: P9 iter rbx=%llx val=%llx left=%llx\n",
+                (int)getpid(), (unsigned long long)gr[REG_RBX],
+                (unsigned long long)val,
+                (unsigned long long)gr[REG_RDI]);
+        return 1;
+    }
+    case 0x147ebf558: {
+        u64 val = 0;
+        regt_peek(gr[REG_RDX], &val, 8);
+        dprintf(fd, "[%d] regt: P10 INSERT2 set=%llx keyslot=%llx val=%llx\n",
+                (int)getpid(), (unsigned long long)gr[REG_RCX],
+                (unsigned long long)gr[REG_RDX],
+                (unsigned long long)val);
+        return 1;
+    }
+    case 0x147ebf5f0:
+        dprintf(fd, "[%d] regt: P11 iter-done rdi=%llx\n",
+                (int)getpid(), (unsigned long long)gr[REG_RDI]);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void regt_stop(ucontext_t *uc, const char *why)
+{
+    greg_t *gr = uc->uc_mcontext.gregs;
+    int fd = regt_fd();
+    u64 rip = (u64)gr[REG_RIP];
+    u64 total = g_regtc_steps;
+    u64 start = total > 4096 ? total - 4096 : 0;
+    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+    dprintf(fd, "[%d] regt: SEG END why=%s steps=%llu rip=%llx rsp=%llx\n",
+            (int)getpid(), why, (unsigned long long)total,
+            (unsigned long long)rip, (unsigned long long)gr[REG_RSP]);
+    for (u64 i = start; i < total; i++) {
+        u64 *r = g_regtc_ring[i & (REGT_RINGN - 1)];
+        dprintf(fd, "[%d] regt: S%llu rip=%llx ax=%llx bx=%llx cx=%llx "
+                    "dx=%llx si=%llx di=%llx bp=%llx r8=%llx r9=%llx "
+                    "r12=%llx r13=%llx r14=%llx rsp=%llx\n",
+                (int)getpid(), (unsigned long long)i,
+                (unsigned long long)r[0], (unsigned long long)r[1],
+                (unsigned long long)r[2], (unsigned long long)r[3],
+                (unsigned long long)r[4], (unsigned long long)r[5],
+                (unsigned long long)r[6], (unsigned long long)r[7],
+                (unsigned long long)r[8], (unsigned long long)r[9],
+                (unsigned long long)r[12], (unsigned long long)r[13],
+                (unsigned long long)r[14], (unsigned long long)r[15]);
+    }
+    regt_globals("seg-end");
+    g_regtc_caps++;
+    if (g_regtc_caps >= REGT_MAXCAP) {
+        for (int i = 0; i < 3; i++)
+            mprotect((void *)(uintptr_t)regt_pages[i], 0x1000,
+                     PROT_READ | PROT_EXEC);
+        g_regtc_state = 3;
+        dprintf(fd, "[%d] regt: DONE captures=%d pages restored\n",
+                (int)getpid(), g_regtc_caps);
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (g_regtc_consumed & (1 << i))
+            continue;
+        if (mprotect((void *)(uintptr_t)regt_pages[i], 0x1000,
+                     PROT_READ) != 0)
+            dprintf(fd, "[%d] regt: re-strip pg%d failed errno=%d\n",
+                    (int)getpid(), i, errno);
+    }
+    g_regtc_state = 1;
+    dprintf(fd, "[%d] regt: SEG re-armed capture=%d\n",
+            (int)getpid(), g_regtc_caps);
+}
+
+/* TF single-step while g_regtc_state == 2 (consumes the SIGTRAP) */
+static void regt_step(ucontext_t *uc)
+{
+    greg_t *gr = uc->uc_mcontext.gregs;
+    u64 rip = (u64)gr[REG_RIP];
+    u64 n = g_regtc_steps++;
+    u64 *e = g_regtc_ring[n & (REGT_RINGN - 1)];
+    e[0] = rip;
+    e[1] = (u64)gr[REG_RAX];
+    e[2] = (u64)gr[REG_RBX];
+    e[3] = (u64)gr[REG_RCX];
+    e[4] = (u64)gr[REG_RDX];
+    e[5] = (u64)gr[REG_RSI];
+    e[6] = (u64)gr[REG_RDI];
+    e[7] = (u64)gr[REG_RBP];
+    e[8] = (u64)gr[REG_R8];
+    e[9] = (u64)gr[REG_R9];
+    e[10] = (u64)gr[REG_R10];
+    e[11] = (u64)gr[REG_R11];
+    e[12] = (u64)gr[REG_R12];
+    e[13] = (u64)gr[REG_R13];
+    e[14] = (u64)gr[REG_R14];
+    e[15] = (u64)gr[REG_RSP];
+    regt_probe(uc, rip);
+    {
+        int stop = 0;
+        const char *why = "cap";
+        switch (rip) {
+        case 0x147ebdade: stop = 1; why = "join-dade";    break;
+        case 0x147ebe370: stop = 1; why = "past-modwalk"; break;
+        case 0x147ebe601: stop = 1; why = "modwalk-fail"; break;
+        case 0x147ebe856: stop = 1; why = "early-out";    break;
+        case 0x147ebf633: stop = 1; why = "join-633";     break;
+        case 0x147ebf791: stop = 1; why = "tail-791";     break;
+        case 0x147ebf92a: stop = 1; why = "tail-92a";     break;
+        }
+        if (!stop && n >= REGT_CAP)
+            stop = 1;
+        if (stop) {
+            regt_stop(uc, why);
+            return;
+        }
+    }
+    gr[REG_EFL] |= (greg_t)0x100;
+}
+
+/* SIGSEGV dispatch for the guarded pages; 1 = consumed */
+static int regt_segv(ucontext_t *uc, siginfo_t *info)
+{
+    u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    u64 addr = (u64)(uintptr_t)info->si_addr;
+    int pg = -1;
+    for (int i = 0; i < 3; i++)
+        if (rip >= regt_pages[i] && rip < regt_pages[i] + 0x1000)
+            pg = i;
+    if (pg >= 0) {
+        /* instruction fetch on a stripped page: restore it */
+        mprotect((void *)(uintptr_t)regt_pages[pg], 0x1000,
+                 PROT_READ | PROT_EXEC);
+        if (g_regtc_state == 2)
+            return 1;              /* segment crossing another page */
+        if (g_regtc_consumed & (1 << pg))
+            return 1;
+        {
+            int okstart = (pg == 2) ||
+                          (rip >= 0x147ebd86cULL && rip < 0x147ebdb00ULL) ||
+                          (rip >= 0x147ebe000ULL && rip < 0x147ebe020ULL);
+            if (!okstart) {
+                static volatile int pt_cnt;
+                int c = ++pt_cnt;
+                g_regtc_pending |= (1 << pg);
+                if (c <= 4 || (c & 63) == 0)
+                    dprintf(regt_fd(), "[%d] regt: passthrough pg%d rip=%llx "
+                            "(restored, re-strip pending, n=%d)\n",
+                            (int)getpid(), pg, (unsigned long long)rip, c);
+                if (c >= 32) {
+                    /* a hot non-init function shares this page: stop
+                     * guarding it rather than thrash faults forever */
+                    g_regtc_consumed |= (1 << pg);
+                    g_regtc_pending &= ~(1 << pg);
+                    dprintf(regt_fd(), "[%d] regt: pg%d unguarded "
+                            "(passthrough n=%d)\n", (int)getpid(), pg, c);
+                }
+                return 1;
+            }
+        }
+        g_regtc_steps = 0;
+        g_regtc_state = 2;
+        dprintf(regt_fd(), "[%d] regt: SEG START pg%d rip=%llx rsp=%llx\n",
+                (int)getpid(), pg, (unsigned long long)rip,
+                (unsigned long long)uc->uc_mcontext.gregs[REG_RSP]);
+        regt_globals("seg-start");
+        uc->uc_mcontext.gregs[REG_EFL] |= (greg_t)0x100;
+        return 1;
+    }
+    /* data write into a stripped page: stock text is r-x, so this means
+     * the protection is re-mapping; give the page back fully */
+    for (int i = 0; i < 3; i++) {
+        if ((g_regtc_consumed & (1 << i)) ||
+            addr < regt_pages[i] || addr >= regt_pages[i] + 0x1000)
+            continue;
+        mprotect((void *)(uintptr_t)regt_pages[i], 0x1000,
+                 PROT_READ | PROT_WRITE | PROT_EXEC);
+        g_regtc_consumed |= (1 << i);
+        dprintf(regt_fd(), "[%d] regt: DATA fault pg%d addr=%llx rip=%llx "
+                "— page restored RWX and unguarded\n",
+                (int)getpid(), i, (unsigned long long)addr,
+                (unsigned long long)rip);
+        return 1;
+    }
+    return 0;
+}
+
+static void regt_try_arm(void)
+{
+    static int env_ok = -1;
+    static int strip_ok = -1;
+    static int sig_ok;
+    if (env_ok < 0)
+        env_ok = getenv("D2_REGTRACE") != NULL;
+    /* Opt-in: the exec-strips wedge the init when they survive into the
+     * running phase (run 254: DRM tamper-reacts to r-- on its own text,
+     * boot stalls, main thread spins userspace).  Default OFF; the
+     * prefill above is the primary mechanism now. */
+    if (strip_ok < 0)
+        strip_ok = getenv("D2_REGSTRIP") != NULL;
+    if (!env_ok || !strip_ok || g_regtc_state == 2 || g_regtc_state == 3)
+        return;
+    if (!sig_ok) {
+        static const struct { u64 a; u8 b[7]; int n; } sigs[] = {
+            { 0x147ebdade, { 0x44, 0x88, 0x2d, 0x63, 0x49, 0x45, 0x03 }, 7 },
+            { 0x147ebe043, { 0x84, 0xc0 }, 2 },
+            { 0x147ebf545, { 0x4c, 0x39, 0x2b }, 3 },
+            { 0x147ebf558, { 0xe8, 0xa3, 0x08, 0x00, 0x00 }, 5 },
+        };
+        u8 cur[7];
+        for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+            if (!regt_peek(sigs[i].a, cur, sigs[i].n) ||
+                memcmp(cur, sigs[i].b, sigs[i].n))
+                return;            /* text not final yet (or moved) */
+        }
+        sig_ok = 1;
+        LOGF("regtc: text signatures verified");
+    }
+    /* The DRM re-maps its text at the phase transition: run 253 armed
+     * on signatures alone and the strip was wiped back to r-x before
+     * the continuation ran.  The arena store at 0x147ebdd04 happens
+     * INSIDE the init, before AddVEH / the string chain / the
+     * registration block — so gate the strip on it and RE-strip on
+     * every beat while idle, so no later DRM re-map can unguard us. */
+    {
+        u64 arena = 0;
+        if (!regt_peek(0x14b312898, &arena, 8) || !arena)
+            return;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (g_regtc_consumed & (1 << i))
+            continue;
+        if (mprotect((void *)(uintptr_t)regt_pages[i], 0x1000,
+                     PROT_READ) != 0) {
+            dprintf(regt_fd(), "[%d] regt: arm mprotect pg%d failed "
+                    "errno=%d\n", (int)getpid(), i, errno);
+            return;
+        }
+    }
+    if (g_regtc_state == 0) {
+        g_regtc_state = 1;
+        LOGF("regtc: guards armed post-arena (pg1/pg2/pg3 exec-stripped)");
+    }
+}
+
 static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 {
     static volatile int busy;
@@ -2935,6 +3477,16 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
     u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
     u64 addr = (u64)(uintptr_t)info->si_addr;
     u64 page = g_engine_page;
+
+    /* regtc read-guard: a handler-local regt_peek faulted; longjmp back
+     * into it (must precede everything, and only our own thread can
+     * have the flag set — it is __thread) */
+    if (g_regtc_readguard)
+        siglongjmp(g_regtc_env, 1);
+    /* regtc page guards: fetch fault on an exec-stripped init page */
+    if ((g_regtc_state == 1 || g_regtc_state == 2) &&
+        regt_segv(uc, info))
+        return;
 
     /* KUEDRAN (SIGSEGV side): a fault whose rip is inside
      * KiUserExceptionDispatcher — e.g. the dispatcher's call push
@@ -4914,6 +5466,28 @@ static void *gate_preinstall_thread(void *arg)
         if (engine_page && !g_gp_nop_done) {
             if (builder_gp_nop() == 0)
                 g_gp_nop_done = 1;
+        }
+        /* regt-prefill: fill the module-dir buffers before the init's
+         * getter runs (the primary fix; self-gating, retries per beat) */
+        regt_prefill_dir();
+        /* regtc: exec-strip the init registration pages once the DRM
+         * text carries the expected final bytes (5ms beat, arms once;
+         * requires D2_REGTRACE + D2_REGSTRIP — see run 254 wedge) */
+        regt_try_arm();
+        /* apply a passthrough page's deferred re-strip once the flow
+         * has moved on (a segment stopped or nothing is being traced) */
+        if (g_regtc_pending && g_regtc_state != 2) {
+            for (int _i = 0; _i < 3; _i++) {
+                if (!(g_regtc_pending & (1 << _i)) ||
+                    (g_regtc_consumed & (1 << _i)))
+                    continue;
+                if (mprotect((void *)(uintptr_t)regt_pages[_i], 0x1000,
+                             PROT_READ) == 0) {
+                    g_regtc_pending &= ~(1 << _i);
+                    dprintf(regt_fd(), "[%d] regt: pending re-strip pg%d "
+                            "applied\n", (int)getpid(), _i);
+                }
+            }
         }
         /* raw-tail dispatch heal (session 31): game process only, and
          * only once the dthunk has recorded the live dispatcher entry in
