@@ -2822,6 +2822,9 @@ static void vehtc_arm(u64 rip)
 static volatile int g_regtc_state;     /* 0 off, 1 guarded, 2 tracing, 3 done */
 static void regt_step(ucontext_t *uc);
 static int regt_segv(ucontext_t *uc, siginfo_t *info);
+static void regi_trap(ucontext_t *uc);
+static volatile int regi_on;
+static void regi_arm(void);
 
 static void gate_trap_handler(int sig, siginfo_t *info, void *uctx_)
 {
@@ -2833,6 +2836,9 @@ static void gate_trap_handler(int sig, siginfo_t *info, void *uctx_)
         return;
     rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
     rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+    /* regi int3 probes: consumed hits return; foreign rips fall through */
+    if (regi_on)
+        regi_trap(uc);
     if (g_regtc_state == 2) {
         regt_step(uc);           /* consumes: TF re-set or cleared inside */
         return;
@@ -3081,9 +3087,9 @@ static void regt_prefill_dir(void)
     u16 chk[2] = { 0xffff, 0xffff };
     int vok = ok1 && regt_peek(PREFILL_BUF_MAIN, chk, sizeof(chk)) &&
               chk[0] == w[0] && chk[1] == w[1];
-    LOGF("regt-prefill: state=%s main=%d sib=%d verify=%d first=%04x "
-         "n=%zu", empty ? "empty" : "fallback", ok1, ok2, vok,
-         (unsigned)chk[0], n);
+    LOGF("regt-prefill: state=%s main=%d sib=%d verify=%d "
+         "first=%04x n=%zu", empty ? "empty" : "fallback",
+         ok1, ok2, vok, (unsigned)chk[0], n);
     if (ok1 && ok2 && vok)
         g_prefill_done = 1;
 }
@@ -3091,6 +3097,201 @@ static void regt_prefill_dir(void)
 static int regt_fd(void)
 {
     return g_segv_fd < 0 ? 2 : g_segv_fd;
+}
+
+/* ---- regi: one-shot int3 probes on the init chain (D2_REGINT3=1) ----
+ * Transient 0xcc at the string-chain/registration test points.  On hit:
+ * log registers + selected pointed-to strings, restore the original
+ * byte, rewind rip, re-arm up to REGI_MAXHITS times per site.  Armed
+ * from the preinstall beat once the init's arena is allocated (the
+ * init is in flight), so the byte-change exposure window is
+ * milliseconds — unlike the run 254 exec-strips, which held r-- for
+ * the whole boot and wedged the DRM's tamper response. */
+#define REGI_MAXHITS 4
+static const struct { u64 a; const char *nm; } regi_sites[] = {
+    { 0x147ebe043, "L1res" },   /* test al,al after 0x1480b1ef0 name check */
+    { 0x147ebe0b6, "FIND1" },   /* test rax,rax after 0x1480b2400 lookup */
+    { 0x147ebe0bf, "FB"    },   /* fallback call 0x1480ca69b */
+    { 0x147ebf4c9, "REGB"  },   /* registration block entry */
+    { 0x147ebf545, "ITER"  },   /* loop iter cmp [rbx],r13 */
+    { 0x147ebf558, "INS2"  },   /* INSERT2 call */
+};
+#define REGI_NS (sizeof(regi_sites) / sizeof(regi_sites[0]))
+static u8 regi_orig[REGI_NS];
+static volatile u8 regi_armed[REGI_NS];
+static int regi_hits[REGI_NS];
+static volatile int regi_on;
+
+static void regi_wstr(u64 addr, char *out, size_t outn)
+{
+    u16 w[0x60];
+    size_t o = 0;
+    if (!regt_peek(addr, w, sizeof(w)))
+        return;
+    for (size_t i = 0; i < 0x60 && w[i]; i++) {
+        char c = (w[i] >= 0x20 && w[i] < 0x7f) ? (char)w[i] : '?';
+        if (o + 1 < outn)
+            out[o++] = c;
+    }
+    out[o] = 0;
+}
+
+static void regi_write(u64 addr, u8 b)
+{
+    /* /proc/self/mem first: FOLL_FORCE write needs no mprotect churn
+     * (run 258: the hit-time mprotect dance tripped a DRM timing/
+     * tamper check and wedged the flow before the next probe) */
+    static int mfd = -2;
+    if (mfd == -2)
+        mfd = open("/proc/self/mem", O_RDWR);
+    if (mfd >= 0) {
+        ssize_t rv = pwrite(mfd, &b, 1, (off_t)addr);
+        if (rv == 1)
+            return;
+    }
+    u64 page = addr & ~0xfffULL;
+    if (mprotect((void *)(uintptr_t)page, 0x1000,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGF("regi: mprotect RWX %llx failed errno=%d",
+             (unsigned long long)page, errno);
+        return;
+    }
+    memcpy((void *)(uintptr_t)addr, &b, 1);
+    mprotect((void *)(uintptr_t)page, 0x1000, PROT_READ | PROT_EXEC);
+}
+
+/* dump a std::string-like {ptr,len,cap} object + its chars (inline or
+ * heap).  The OBJECT lives above rsp (safe from our handler frame);
+ * long strings are heap-backed (safe); short SSO inline buffers below
+ * rsp are already trashed by the time we run. */
+static void regi_strobj(u64 obj, const char *tag)
+{
+    u64 f[4];
+    char s[0x61];
+    if (!regt_peek(obj, f, sizeof(f)))
+        return;
+    s[0] = 0;
+    if (f[2] > 7 && f[0] > 0x10000)
+        regi_wstr(f[0], s, sizeof(s));         /* heap */
+    else if (f[2] <= 7)
+        regi_wstr(obj, s, sizeof(s));          /* inline */
+    LOGF("regi: %s obj@%llx {ptr=%llx len=%llu cap=%llu} '%s'",
+         tag, (unsigned long long)obj, (unsigned long long)f[0],
+         (unsigned long long)f[1], (unsigned long long)f[2], s);
+}
+
+static void regi_trap(ucontext_t *uc)
+{
+    u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    u64 site = rip - 1;
+    for (size_t i = 0; i < REGI_NS; i++) {
+        if (!regi_armed[i] || regi_sites[i].a != site)
+            continue;
+        regi_armed[i] = 0;                     /* strict one-shot */
+        regi_write(site, regi_orig[i]);        /* restore + rewind */
+        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)site;
+        {
+            u64 rax = (u64)uc->uc_mcontext.gregs[REG_RAX];
+            u64 rbx = (u64)uc->uc_mcontext.gregs[REG_RBX];
+            u64 rcx = (u64)uc->uc_mcontext.gregs[REG_RCX];
+            u64 rdx = (u64)uc->uc_mcontext.gregs[REG_RDX];
+            u64 rsi = (u64)uc->uc_mcontext.gregs[REG_RSI];
+            u64 rdi = (u64)uc->uc_mcontext.gregs[REG_RDI];
+            u64 rbp = (u64)uc->uc_mcontext.gregs[REG_RBP];
+            u64 r8 = (u64)uc->uc_mcontext.gregs[REG_R8];
+            LOGF("regi: HIT %s #%d rax=%llx rbx=%llx rcx=%llx rdx=%llx "
+                 "rsi=%llx rdi=%llx rbp=%llx r8=%llx",
+                 regi_sites[i].nm, regi_hits[i] + 1,
+                 (unsigned long long)rax, (unsigned long long)rbx,
+                 (unsigned long long)rcx, (unsigned long long)rdx,
+                 (unsigned long long)rsi, (unsigned long long)rdi,
+                 (unsigned long long)rbp, (unsigned long long)r8);
+            if (regi_hits[i] == 0) {
+                char s[0x61];
+                if (regi_sites[i].a == 0x147ebe043) {
+                    regi_strobj(rbp + 0x380, "L1res-built");
+                } else if (regi_sites[i].a == 0x147ebe0b6) {
+                    s[0] = 0;
+                    regi_wstr(rdx, s, sizeof(s));
+                    LOGF("regi: FIND1 lookup name rdx='%s'", s);
+                    regi_strobj(rbp + 0x3d8, "FIND1-nameobj");
+                    regi_strobj(rbp + 0xa30, "FIND1-locator");
+                } else if (regi_sites[i].a == 0x147ebf4c9) {
+                    u64 ent[32];
+                    u8 fl = 0;
+                    regt_peek(rsi + 0x10, ent, sizeof(ent));
+                    regt_peek(rsi + 0x138, &fl, 1);
+                    LOGF("regi: REGB table rsi=%llx flag138=%02x",
+                         (unsigned long long)rsi, fl);
+                    for (int k = 0; k < 32; k++)
+                        if (ent[k])
+                            LOGF("regi: REGB ent[%d][%s]=%llx", k,
+                                 k < 16 ? "A" : "B",
+                                 (unsigned long long)ent[k]);
+                }
+            }
+        }
+        regi_hits[i]++;
+        return;
+    }
+}
+
+static void regi_arm(void)
+{
+    static int env_ok = -1;
+    static int done;
+    if (env_ok < 0)
+        env_ok = getenv("D2_REGINT3") != NULL;
+    if (!env_ok || done)
+        return;
+    /* Only patch text that carries the final bytes (the init decrypts
+     * its pages; patching mid-decrypt corrupts).  One-shot: arm once,
+     * never re-arm — run 257 proved a persistent cc is tolerated (the
+     * storm proceeded normally), while the hit-time mprotect churn was
+     * not (run 258 wedge).  If a phase re-map wipes a cc before its
+     * site fires, the run simply yields no data. */
+    {
+        static const struct { u64 a; u8 b[7]; int n; } sigs[] = {
+            { 0x147ebdade, { 0x44, 0x88, 0x2d, 0x63, 0x49, 0x45, 0x03 }, 7 },
+            { 0x147ebe043, { 0x84, 0xc0 }, 2 },
+            { 0x147ebf545, { 0x4c, 0x39, 0x2b }, 3 },
+            { 0x147ebf558, { 0xe8, 0xa3, 0x08, 0x00, 0x00 }, 5 },
+        };
+        u8 cur[7];
+        for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+            if (!regt_peek(sigs[i].a, cur, sigs[i].n) ||
+                memcmp(cur, sigs[i].b, sigs[i].n))
+                return;            /* text not final yet (or moved) */
+        }
+    }
+    int all = 1;
+    for (size_t i = 0; i < REGI_NS; i++) {
+        u8 chk = 0;
+        if (!regt_peek(regi_sites[i].a, &chk, 1)) {
+            all = 0;
+            continue;
+        }
+        if (chk == 0xcc)
+            continue;
+        regi_orig[i] = chk;
+        regi_write(regi_sites[i].a, 0xcc);
+        chk = 0;
+        regt_peek(regi_sites[i].a, &chk, 1);
+        if (chk != 0xcc) {
+            LOGF("regi: patch verify fail %s @%llx (%02x)",
+                 regi_sites[i].nm, (unsigned long long)regi_sites[i].a,
+                 chk);
+            all = 0;
+            continue;
+        }
+        regi_armed[i] = 1;
+        LOGF("regi: armed %s @%llx orig=%02x", regi_sites[i].nm,
+             (unsigned long long)regi_sites[i].a, chk);
+    }
+    if (all) {
+        done = 1;
+        LOGF("regi: all sites armed one-shot");
+    }
 }
 
 static void regt_globals(const char *tag)
@@ -5470,6 +5671,9 @@ static void *gate_preinstall_thread(void *arg)
         /* regt-prefill: fill the module-dir buffers before the init's
          * getter runs (the primary fix; self-gating, retries per beat) */
         regt_prefill_dir();
+        /* regi: transient int3 probes on the init chain (D2_REGINT3=1;
+         * armed once the init's arena is live) */
+        regi_arm();
         /* regtc: exec-strip the init registration pages once the DRM
          * text carries the expected final bytes (5ms beat, arms once;
          * requires D2_REGTRACE + D2_REGSTRIP — see run 254 wedge) */
