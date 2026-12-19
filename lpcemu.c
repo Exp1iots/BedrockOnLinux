@@ -3225,18 +3225,21 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 fwd:
     {
         static volatile u64 s_rip, s_addr, s_run;
-        /* game-image SIGSEGVs are the game's own VEH business (VMP
-         * section demap/remap self-reads, run 219): wine's unix-side
-         * delivery is still the broken 0x798-overlap path, so hand
-         * these to the PE dispatcher like the SIGILL deliveries. */
+        /* game-image SIGSEGVs: the DRM hooks wine's instrumentation
+         * callback in KUED and owns exception delivery from there
+         * (run 239: the registered VEH's call count never moved —
+         * dispatch_exception's VEH loop never ran).  The callback
+         * handles our #UD deliveries but a delivered c0000005 fetch
+         * fault ends in the unhandled-exception self-destruct
+         * (runs 221-239).  Deliver only genuine data AVs (rip != addr);
+         * fetch faults (rip == addr, the VMP demap-remap signature)
+         * fall through to the FWD stuck-loop heal — the 219-era
+         * survivable behavior. */
         if (rip >= 0x140000000ULL && rip < 0x148226000ULL &&
-            !g_novehdeliv) {
+            !g_novehdeliv && rip != addr) {
             if (!g_kued)
                 vehd_resolve();
-            /* Windows AV params: info[0] 0=read 1=write 8=DEP-execute
-             * (run 221: a fetch fault delivered as info[0]=0 was
-             * CONTINUE_SEARCHed by VMP's remap VEH -> UEF exit).  x86
-             * page-fault error code bit 4 = instruction fetch. */
+            /* Windows AV params: info[0] 0=read 1=write 8=DEP-execute */
             {
                 static volatile u64 c5_logged;
                 u32 err = (u32)uc->uc_mcontext.gregs[REG_ERR];
