@@ -3673,7 +3673,16 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
     ce->legacy.off = -(s32)0x4d0;
     ce->legacy.len = 0x4d0;
     ce->all.off = -(s32)0x4d0;
-    ctx->flags = 0x100007;       /* CONTROL|INTEGER|SEGMENTS */
+    ctx->flags = 0x100003;       /* CONTROL|INTEGER; with FLOAT below this
+                                  * is exactly 0x10000b = wine native
+                                  * delivery (3 sites in x86_64-unix
+                                  * ntdll.so write 0x10000b).  Run 242 sent
+                                  * 0x10000f (SEGMENTS set); the DRM VEH was
+                                  * called on every delivery (refcount
+                                  * acquire/release, count oscillates 1-2)
+                                  * and returned with the context unchanged
+                                  * — an exact ContextFlags check is one
+                                  * candidate reason it declined. */
     if (fp) {
         memcpy(ctx->fltsave, fp, 0x200);
         ctx->mxcsr = *(u32 *)(ctx->fltsave + 0x18);
@@ -3755,6 +3764,91 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
     }
     if (rip >= 0x140000000ULL && rip < 0x148226000ULL &&
         !g_novehdeliv) {
+        /* GATESKIP (run 244): the DRM sprinkles single-byte invalid-
+         * opcode traps (0x1f, 0x27 — both #UD in x86-64) with encrypted
+         * payload blobs that its own VEH is supposed to decode.  Runs
+         * 242/243 proved delivery works end-to-end (KUED ->
+         * dispatch_exception -> the DRM VEH called on every delivery —
+         * the node count is a refcount, acquire/release, not a call
+         * counter) and the VEH still returns with the context
+         * unchanged: 99K deliveries, rip never advances, dlseq walls
+         * at ~202K.  .pdata is DRM-poisoned (all regions share one
+         * bogus UnwindData at rva 0xa58ac9c), so SEH can't pick it up.
+         * Run 244: skipping the first trap (0x147e8c0e4, +5) advanced
+         * dlseq past the old wall (202334 > 202286).  Generalize: any
+         * game-image #UD with an invalid-opcode trap byte, skip to the
+         * first REX.W mov (48 89/48 8b) within 15 bytes — both
+         * observed traps resume exactly there (trap 1: +5 `48 89 7c
+         * 24 10`; trap 2: +12 `48 8b f8`).  For call-gate shape
+         * ([rsp] = an image address) also store rbx at [rsp+8] — the
+         * almost-certainly-stolen `mov [rsp+8],rbx` prologue store;
+         * the shadow slot is caller-owned scratch, so the store is
+         * safe even if the stolen instruction was something else. */
+        {
+            u64 t = 0;
+            static const u8 traps[] = { 0x1f, 0x27, 0x2f, 0x37, 0x3f,
+                                        0x60, 0x61, 0x9a, 0xce, 0xd4,
+                                        0xd5, 0xd6, 0xea };
+            if (mem_peek(rip, &t, 1)) {
+                u8 b0 = (u8)t;
+                int istrap = 0;
+                for (unsigned ti = 0; ti < sizeof(traps); ti++)
+                    if (b0 == traps[ti]) { istrap = 1; break; }
+                if (istrap) {
+                    u8 win[15] = { 0 };
+                    int off = -1;
+                    if (mem_peek(rip + 1, win, 15)) {
+                        for (int i = 0; i + 1 < 15; i++)
+                            if (win[i] == 0x48 &&
+                                (win[i + 1] == 0x89 || win[i + 1] == 0x8b)) {
+                                off = i + 1;
+                                break;
+                            }
+                    }
+                    if (off > 0) {
+                        static volatile u64 g_gateskip;
+                        u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                        u64 ra = 0;
+                        u64 n = __sync_fetch_and_add(&g_gateskip, 1);
+                        if (mem_peek(rsp, &ra, 8) &&
+                            ra >= 0x140000000ULL && ra < 0x148226000ULL)
+                            *(volatile u64 *)(rsp + 8) =
+                                (u64)uc->uc_mcontext.gregs[REG_RBX];
+                        if (n < 20 || (n & 1023) == 0)
+                            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                    "[%d] gate-ill: GATESKIP #%llu rip=%llx "
+                                    "op=%02x + %d rsp=%llx ra=%llx -> %llx\n",
+                                    (int)getpid(),
+                                    (unsigned long long)n,
+                                    (unsigned long long)rip, b0, off,
+                                    (unsigned long long)rsp,
+                                    (unsigned long long)ra,
+                                    (unsigned long long)(rip + off));
+                        uc->uc_mcontext.gregs[REG_RIP] =
+                            (greg_t)(rip + (u64)off);
+                        return;
+                    }
+                    {
+                        static volatile u64 g_gateskipmiss;
+                        u64 n = __sync_fetch_and_add(&g_gateskipmiss, 1);
+                        if (n < 20 || (n & 1023) == 0) {
+                            u8 win2[15] = { 0 };
+                            u64 w2 = 0;
+                            mem_peek(rip + 1, win2, 15);
+                            for (int i = 0; i < 15; i++)
+                                w2 |= (u64)win2[i] << (i * 8);
+                            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                    "[%d] gate-ill: GATESKIPMISS #%llu "
+                                    "rip=%llx op=%02x win=%030llx\n",
+                                    (int)getpid(),
+                                    (unsigned long long)n,
+                                    (unsigned long long)rip, b0,
+                                    (unsigned long long)w2);
+                        }
+                    }
+                }
+            }
+        }
         if (!g_kued)
             vehd_resolve();
         if (vehd_deliver(uc, rip, 0xc000001d, 0, 0, 0))

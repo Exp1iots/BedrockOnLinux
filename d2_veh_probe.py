@@ -218,7 +218,7 @@ def probe_one(pid):
             cached = int.from_bytes(rd(pid, count_addr, 8), "little")
             if node != last_node:
                 print(f"  [{time.time()-t0:6.2f}s] poll {n}: first node "
-                      f"-> {node:#x} (was {last_node:#x})")
+                      f"-> {node:#x} (was {last_node if last_node is not None else 'none'})")
                 last_node = node
             if cached != last_cached:
                 print(f"  [{time.time()-t0:6.2f}s] poll {n}: CACHED count "
