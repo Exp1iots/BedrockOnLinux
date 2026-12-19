@@ -1496,6 +1496,8 @@ static int engine_slot_write(u64 val)
  * data live in the free 0x80-0x47f window (guard at 0x480, the thunk
  * installer's memset starts at 0x1000). */
 #define TDT_TAILHEAL 0x100   /* heal stub code (entered via patched tail) */
+#define TDT_TAILABI  0x3d0   /* synthetic raw-tail dispatcher entry */
+#define TDT_TAILRESTORE 0x3f0 /* raw-tail return restoration */
 #define TDT_TAILPARK 0x1d0   /* 2-byte spin loop: fatal-fault parking.
                               * Run 167: was 0x178 — INSIDE the stub's
                               * 0x100..0x195 span, so the stub build
@@ -2711,6 +2713,14 @@ static void arena_mirror(void)
     }
 }
 
+/* veh-deliv (game-image exceptions -> Wine PE dispatcher): defined
+ * below gate_ill_handler, needed by both handlers */
+static int g_novehdeliv;         /* D2_NOVEHDELIV kill switch */
+static u64 g_kued;               /* KiUserExceptionDispatcher */
+static void vehd_resolve(void);
+static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
+                        u64 info0, u64 info1);
+
 static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 {
     static volatile int busy;
@@ -3022,6 +3032,14 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
      * so the escape is bounded by the stack; zeroed stack regions pop
      * through one fault+heal each until live frames appear. */
     if (rip == addr && rip != 0) {
+        /* VMP section self-demap (run 220): a fetch fault INSIDE the
+         * game image is the game's remap-VEH business — derail_heal
+         * stole 98K of them (ret=6fffffc5bdf5 loop, the demapped
+         * section never remapped, game self-destructed 0xC0000005 via
+         * its unhandled-exception filter).  Route to fwd's c0000005
+         * delivery instead. */
+        if (rip >= 0x140000000ULL && rip < 0x148226000ULL)
+            goto fwd;
         if (derail_heal(uc, rip, addr, "FETCH"))
             return;
         goto fwd;
@@ -3207,6 +3225,39 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
 fwd:
     {
         static volatile u64 s_rip, s_addr, s_run;
+        /* game-image SIGSEGVs are the game's own VEH business (VMP
+         * section demap/remap self-reads, run 219): wine's unix-side
+         * delivery is still the broken 0x798-overlap path, so hand
+         * these to the PE dispatcher like the SIGILL deliveries. */
+        if (rip >= 0x140000000ULL && rip < 0x148226000ULL &&
+            !g_novehdeliv) {
+            if (!g_kued)
+                vehd_resolve();
+            /* Windows AV params: info[0] 0=read 1=write 8=DEP-execute
+             * (run 221: a fetch fault delivered as info[0]=0 was
+             * CONTINUE_SEARCHed by VMP's remap VEH -> UEF exit).  x86
+             * page-fault error code bit 4 = instruction fetch. */
+            {
+                static volatile u64 c5_logged;
+                u32 err = (u32)uc->uc_mcontext.gregs[REG_ERR];
+                u64 i0 = (err & 0x10) ? 8 : ((err & 2) ? 1 : 0);
+                if (__sync_fetch_and_add(&c5_logged, 1) == 0) {
+                    u64 gr = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                    u64 ra = 0;
+                    mem_peek(gr, &ra, 8);
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: C5DELIVER err=%x i0=%llx "
+                            "rip=%llx addr=%llx rsp=%llx [rsp]=%llx\n",
+                            (int)getpid(), err, (unsigned long long)i0,
+                            (unsigned long long)rip,
+                            (unsigned long long)addr,
+                            (unsigned long long)gr,
+                            (unsigned long long)ra);
+                }
+                if (vehd_deliver(uc, rip, 0xc0000005, 2, i0, addr))
+                    return;
+            }
+        }
         u64 n = __sync_fetch_and_add(&g_segv_fwdcnt, 1);
         /* stuck-loop detector (run 125: the healed thread escaped into
          * ntdll.so and data-faulted at the same (rip,addr) 19 billion
@@ -3325,6 +3376,312 @@ fwd:
  * keeps the tripwire's -ENOSYS and r15 is untouched.  Any other tail
  * rip is torn-write debris: park the thread on the engine-page spin
  * (observable, alive) instead of dying by ILL. */
+/* ---- game #UD -> Wine PE-side exception delivery (run 217 fix) ----
+ * The unix-side delivery (wine sigill_handler -> setup_raise_exception)
+ * sizes its exc frame as rsp - ((rsp - 0x5c0 - xstate_size) & ~63) ~= rsp
+ * - 0x798 here, but the kernel's SIGILL sigframe on this host is only
+ * ~0x620 deep, so the frame overlaps the handler's own struct xcontext
+ * tail; the rep movsq context copy clobbers XState.Offset before
+ * xstate_from_context reads it and the #GP parks the thread in
+ * NtGetContextThread forever (run 217, pid 2405215).  Wine master has
+ * the same formula — a host layout mismatch, not an upstream bug.
+ *
+ * Bypass: build the exact exc_stack_layout the PE side expects
+ * (context 0x000, context_ex 0x4d0, rec 0x4f0, machine_frame 0x590,
+ * xstate blob 0x5c0) on the game stack below the sigframe, switch rsp
+ * and call KiUserExceptionDispatcher.  The live ntdll.dll entry
+ * (rva 0x10a90, run 217 disasm) reads rec=[rsp+0x4f0], ctx=[rsp] —
+ * stack ABI, not rcx/rdx.  VEH -> SEH -> NtContinue then restores the
+ * game without ever running the unix exc-frame math.  Frame placement
+ * mirrors Wine's own (rsp-relative scratch, below the game rsp) so the
+ * unwind chain runs on the real stack; 0x1000 of clearance keeps the
+ * frame clear of the kernel sigframe, which stays intact for the
+ * fall-through path.  Kill switch: D2_NOVEHDELIV. */
+struct win_ctx_chunk { s32 off; u32 len; };
+struct win_ctx_ex { struct win_ctx_chunk all, legacy, xstate; };
+
+struct win_context {
+    u64 home[6];                 /* 0x00: shadow-space target */
+    u32 flags;                   /* 0x30 */
+    u32 mxcsr;                   /* 0x34 */
+    u16 cs, ds, es, fs, gs, ss;  /* 0x38 */
+    u32 eflags;                  /* 0x44 */
+    u64 dr[6];                   /* 0x48 dr0..dr7 */
+    u64 rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u64 rip;                     /* 0xf8 */
+    u8  fltsave[0x200];          /* 0x100: XSAVE_FORMAT */
+    u8  vector[0x1a0];           /* 0x300 */
+    u64 vec_ctl, dbg_ctl, lb_to, lb_from, le_to, le_from;
+};
+typedef char win_context_size_ok[sizeof(struct win_context) == 0x4d0 ? 1 : -1];
+
+struct win_exc_rec {
+    u32 code, flags;
+    u64 rec, addr;
+    u32 nparams, pad;
+    u64 info[15];
+};
+typedef char win_exc_rec_size_ok[sizeof(struct win_exc_rec) == 0x98 ? 1 : -1];
+
+#define VEHD_CTX    0x000
+#define VEHD_EX     0x4d0
+#define VEHD_REC    0x4f0
+#define VEHD_MFRAME 0x590
+#define VEHD_XS     0x5c0
+#define VEHD_CLEAR  0x1000   /* below-sigframe clearance */
+
+static u64 g_kusd_ext;           /* KUSD XState.EnabledFeatures & ~3 */
+static u32 g_kusd_xsize;         /* xstate component size (Size - 0x200) */
+static u64 g_kusd_alignf;        /* KUSD XState.AlignedFeatures */
+static u32 g_kusd_compact;       /* CompactionEnabled */
+static u64 g_kusd_foff[16], g_kusd_fsize[16];
+
+/* KUSD XState table (0x7ffe03d8, verified live run 217: EnabledFeatures
+ * 0x1f, Size 0x3c0, CompactionEnabled 1, Features[2] YMM off 0x240). */
+static void vehd_read_kusd(void)
+{
+    volatile u8 *k = (volatile u8 *)0x7ffe0000ull;
+    u64 ena = *(volatile u64 *)(k + 0x3d8);
+    u32 size = *(volatile u32 *)(k + 0x3e8);
+    u32 bits = *(volatile u32 *)(k + 0x3ec);
+    if ((ena & 3) != 3 || size < 0x240 || size > 0x2000)
+        return;
+    for (int i = 0; i < 16; i++) {
+        g_kusd_foff[i] = *(volatile u32 *)(k + 0x3f0 + 8 * i);
+        g_kusd_fsize[i] = *(volatile u32 *)(k + 0x3f4 + 8 * i);
+    }
+    g_kusd_ext = ena & ~(u64)3 & 0xffffULL;   /* sizes known to bit 15 */
+    g_kusd_xsize = size - 0x200;
+    g_kusd_alignf = *(volatile u64 *)(k + 0x5f8);
+    g_kusd_compact = (bits >> 1) & 1;
+}
+
+/* Locate the PE image base + KiUserExceptionDispatcher.  Raw syscalls
+ * only: this runs from the SIGILL path until the beat loop wins the
+ * race, and stdio/malloc are not signal-safe. */
+static void vehd_resolve(void)
+{
+    static char maps[1 << 18];
+    static const char kname[] = "KiUserExceptionDispatcher";
+    int fd, n, off = 0;
+    u64 base = 0;
+
+    if (g_kued)
+        return;
+    fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0)
+        return;
+    while (off < (int)sizeof(maps) - 1 &&
+           (n = read(fd, maps + off, sizeof(maps) - 1 - off)) > 0)
+        off += n;
+    close(fd);
+    maps[off] = 0;
+    for (char *p = maps; p && *p; ) {
+        char *eol = strchr(p, '\n');
+        u64 a, b;
+        if (eol) *eol = 0;
+        if (strstr(p, "x86_64-windows/ntdll.dll") &&
+            sscanf(p, "%lx-%lx", &a, &b) == 2 &&
+            (!base || a < base))
+            base = a;
+        p = eol ? eol + 1 : NULL;
+    }
+    if (!base)
+        return;
+    {
+        u32 lfanew = *(volatile u32 *)(base + 0x3c);
+        u64 opt = base + lfanew + 0x18;
+        u64 exp;
+        u32 nnames;
+        if (lfanew < 0x40 || lfanew > 0x1000 ||
+            *(volatile u16 *)opt != 0x20b)
+            return;
+        exp = base + *(volatile u32 *)(opt + 0x70);
+        nnames = *(volatile u32 *)(exp + 0x18);
+        if (nnames > 0x20000)
+            return;
+        u64 aof = base + *(volatile u32 *)(exp + 0x1c);
+        u64 aon = base + *(volatile u32 *)(exp + 0x20);
+        u64 aoo = base + *(volatile u32 *)(exp + 0x24);
+        for (u32 i = 0; i < nnames; i++) {
+            const volatile char *np = (const volatile char *)
+                (base + *(volatile u32 *)(aon + 4 * (u64)i));
+            int j;
+            for (j = 0; kname[j]; j++)
+                if (np[j] != kname[j])
+                    break;
+            if (kname[j] || np[j])
+                continue;
+            u16 ord = *(volatile u16 *)(aoo + 2 * (u64)i);
+            u32 frva = *(volatile u32 *)(aof + 4 * (u64)ord);
+            if (frva)
+                g_kued = base + frva;
+            break;
+        }
+    }
+    if (g_kued) {
+        vehd_read_kusd();
+        LOGF("veh-deliv armed: kued=%llx kusd ext=%llx xsize=%x compact=%u",
+             (unsigned long long)g_kued, (unsigned long long)g_kusd_ext,
+             g_kusd_xsize, g_kusd_compact);
+    }
+}
+
+/* Wine's copy_xstate (dlls/ntdll/unix/system.c), verbatim against the
+ * KUSD tables; src = the kernel sigframe xsave header (standard
+ * offsets, xcomp_bv 0 on this host — verified live), dst = the compact
+ * blob appended to the delivered frame. */
+static int vehd_next_off(int off, u64 comp, int idx)
+{
+    u64 fm = 1ULL << idx;
+    if (!comp)
+        return (int)g_kusd_foff[idx + 1] - 0x200;
+    if (comp & fm) off += (int)g_kusd_fsize[idx];
+    if (g_kusd_alignf & (fm << 1)) off = (off + 63) & ~63;
+    return off;
+}
+
+static void vehd_copy_xstate(u8 *dst, u8 *src, u64 mask)
+{
+    u64 scom = *(volatile u64 *)(src + 8);
+    u64 dcom = *(volatile u64 *)(dst + 8);
+    mask &= g_kusd_ext & *(volatile u64 *)src;
+    if (scom) mask &= scom;
+    if (dcom) mask &= dcom;
+    *(volatile u64 *)dst = (*(volatile u64 *)dst & ~g_kusd_ext) | mask;
+    mask >>= 2;
+    int soff = 0x40, doff = 0x40, i = 2;
+    while (1) {
+        if (mask & 1)
+            memcpy(dst + doff, src + soff, (size_t)g_kusd_fsize[i]);
+        if (!(mask >>= 1) || i >= 14) break;
+        soff = vehd_next_off(soff, scom, i);
+        doff = vehd_next_off(doff, dcom, i);
+        i++;
+    }
+}
+
+/* Rewrites the sigframe to resume at KiUserExceptionDispatcher over the
+ * frame; the kernel's sigreturn performs the switch, which restores the
+ * signal mask (a raw rsp switch would leave SIGILL blocked for the
+ * thread's lifetime) and the handler-exit flag state exactly as wine's
+ * own setup_raise_exception flow does.  Run 218: the raw-call variant
+ * entered the dispatcher (VEHDEL #0, same rip as the 217 park) and the
+ * process died _exit(0) 1ms later — reverted to the sigreturn
+ * mechanism.  Returns 1 when the sigframe was rewritten; 0 = skip,
+ * caller falls through to the old path.  Run 219: after the SIGILL
+ * deliveries the game ran its VMP section demap/remap cycle — SIGSEGV
+ * self-reads at a game rip that lpcemu forwarded to wine's STILL-broken
+ * unix delivery (32768 FWDs -> STUCKPARK).  Game-image SIGSEGVs now
+ * deliver the same way as c0000005 with the kernel error/CR2 params. */
+static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
+                        u64 info0, u64 info1)
+{
+    static volatile u64 g_vehd_cnt;
+    greg_t *g = uc->uc_mcontext.gregs;
+    u8 *fp = (u8 *)uc->uc_mcontext.fpregs;
+    u64 grsp = (u64)g[REG_RSP];
+    u64 fr;
+    struct win_context *ctx;
+    struct win_ctx_ex *ce;
+    struct win_exc_rec *rec;
+
+    if (!g_kued || !g_kusd_xsize)
+        return 0;
+    if (grsp <= 0x100000ULL || grsp >= 0x800000000000ULL)
+        return 0;
+    fr = (grsp - VEHD_CLEAR - 0x780) & ~63ULL;
+    ctx = (struct win_context *)(fr + VEHD_CTX);
+    ce = (struct win_ctx_ex *)(fr + VEHD_EX);
+    rec = (struct win_exc_rec *)(fr + VEHD_REC);
+    memset((void *)fr, 0, 0x780);
+
+    ctx->rax = g[REG_RAX];   ctx->rcx = g[REG_RCX];
+    ctx->rdx = g[REG_RDX];   ctx->rbx = g[REG_RBX];
+    ctx->rsp = g[REG_RSP];   ctx->rbp = g[REG_RBP];
+    ctx->rsi = g[REG_RSI];   ctx->rdi = g[REG_RDI];
+    ctx->r8  = g[REG_R8];    ctx->r9  = g[REG_R9];
+    ctx->r10 = g[REG_R10];   ctx->r11 = g[REG_R11];
+    ctx->r12 = g[REG_R12];   ctx->r13 = g[REG_R13];
+    ctx->r14 = g[REG_R14];   ctx->r15 = g[REG_R15];
+    ctx->rip = g[REG_RIP];
+    ctx->eflags = (u32)g[REG_EFL];
+    {
+        u64 csf = (u64)g[REG_CSGSFS];
+        ctx->cs = csf & 0xffff;
+        ctx->fs = (csf >> 32) & 0xffff;
+        ctx->ss = (csf >> 48) & 0xffff;
+        ctx->ds = ctx->es = ctx->gs = ctx->ss;   /* wine: ds64_sel */
+    }
+    ce->legacy.off = -(s32)0x4d0;
+    ce->legacy.len = 0x4d0;
+    ce->all.off = -(s32)0x4d0;
+    ctx->flags = 0x100007;       /* CONTROL|INTEGER|SEGMENTS */
+    if (fp) {
+        memcpy(ctx->fltsave, fp, 0x200);
+        ctx->mxcsr = *(u32 *)(ctx->fltsave + 0x18);
+        ctx->flags |= 0x100008;  /* FLOATING_POINT */
+        ce->xstate.off = VEHD_XS - VEHD_EX;      /* 0xf0 */
+        ce->xstate.len = g_kusd_xsize;
+        ce->all.len = 0x4d0 + ce->xstate.off + ce->xstate.len;
+        *(volatile u64 *)(fr + VEHD_XS + 8) =
+            g_kusd_compact ? (0x8000000000000000ULL | g_kusd_ext) : 0;
+        vehd_copy_xstate((u8 *)fr + VEHD_XS, fp + 0x200,
+                         *(volatile u64 *)(fp + 0x200));
+        ctx->flags |= 0x100040;  /* XSTATE */
+    } else {
+        ce->xstate.off = 0;      /* wine context_init_xstate(NULL) */
+        ce->xstate.len = 25;
+        ce->all.len = 0x4d0 + 24;
+    }
+    rec->code = code;            /* c000001d #UD / c0000005 access */
+    rec->flags = 0;
+    rec->addr = rip;
+    rec->nparams = nparams;
+    rec->info[0] = info0;
+    rec->info[1] = info1;
+    *(volatile u64 *)(fr + VEHD_MFRAME) = rip;
+    *(volatile u64 *)(fr + VEHD_MFRAME + 0x18) = grsp;
+    {
+        u64 n = __sync_fetch_and_add(&g_vehd_cnt, 1);
+        if (n < 20 || (n & 1023) == 0)
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-ill: VEHDEL #%llu rip=%llx rsp=%llx -> "
+                    "frame %llx kued=%llx bv=%llx\n",
+                    (int)getpid(), (unsigned long long)n,
+                    (unsigned long long)rip,
+                    (unsigned long long)grsp,
+                    (unsigned long long)fr,
+                    (unsigned long long)g_kued,
+                    (unsigned long long)
+                    (fp ? *(volatile u64 *)(fp + 0x200) : 0));
+    }
+    /* switch via sigreturn: rip -> dispatcher, rsp -> frame; clear
+     * single-step/direction/align on the RESUMED context (wine masks
+     * these on the sigcontext, the delivered ctx keeps the raw EFlags
+     * so NtContinue gives the game its own TF back for VMP traps). */
+    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)(0x100 | 0x400 | 0x40000);
+    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)fr;
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)g_kued;
+    {
+        u64 n = __sync_fetch_and_add(&g_vehd_cnt, 1);
+        if (n < 20 || (n & 1023) == 0)
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-ill: VEHDEL #%llu code=%x rip=%llx rsp=%llx -> "
+                    "frame %llx kued=%llx bv=%llx efl=%llx\n",
+                    (int)getpid(), (unsigned long long)n, code,
+                    (unsigned long long)rip,
+                    (unsigned long long)grsp,
+                    (unsigned long long)fr,
+                    (unsigned long long)g_kued,
+                    (unsigned long long)
+                    (fp ? *(volatile u64 *)(fp + 0x200) : 0),
+                    (unsigned long long)(u64)uc->uc_mcontext.gregs[REG_EFL]);
+    }
+    return 1;
+}
+
 static struct sigaction g_our_ill, g_old_ill;
 
 static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
@@ -3335,6 +3692,17 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
     if (!uc)
         goto fwd;
     u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    if (rip >= 0x140000000ULL && rip < 0x148226000ULL &&
+        !g_novehdeliv) {
+        if (!g_kued)
+            vehd_resolve();
+        if (vehd_deliver(uc, rip, 0xc000001d, 0, 0, 0))
+            return;
+        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                "[%d] gate-ill: VEHDEL skip rip=%llx kued=%llx — fwd\n",
+                (int)getpid(), (unsigned long long)rip,
+                (unsigned long long)g_kued);
+    }
     for (int ti = 0; ti < g_tail_nslot; ti++) {
         u64 S = g_tail_slot[ti];
         if (rip < S || rip >= S + 8)
@@ -3430,6 +3798,7 @@ static void gate_segv_install(void)
     g_our_ill.sa_sigaction = gate_ill_handler;
     g_our_ill.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&g_our_ill.sa_mask);
+    g_novehdeliv = getenv("D2_NOVEHDELIV") != NULL;
     gate_segv_reassert();
 }
 
@@ -3750,7 +4119,26 @@ static void tail_heal_install(u8 *pg)
      * carries WINE SSNs (the descrambler's node+0x28). */
     u32 term_ssn = 0x2c, thrd_ssn = 0x53;
     *(volatile u64 *)(pg + TDT_TAILEXP) = exp;
-    *(volatile u64 *)(pg + TDT_TAILJMP) = disp;
+    /* The raw tail reaches the dispatcher with the wrapper's return in
+     * [rsp].  Wine's dispatcher pops that return and subtracts 0xb, so a
+     * direct tail-jmp returns into the wrapper's header store.  Reproduce
+     * the raw tail's not/xchg around a synthetic dispatcher call: ORIG
+     * returns to TAILRESTORE, which undoes the dance and returns to the
+     * real wrapper return with the original stack and r15. */
+    u8 *abi = pg + TDT_TAILABI;
+    abi[0] = 0x48; abi[1] = 0xF7; abi[2] = 0x14; abi[3] = 0x24;
+    abi[4] = 0x4C; abi[5] = 0x87; abi[6] = 0x3C; abi[7] = 0x24;
+    abi[8] = 0x49; abi[9] = 0xBB;
+    u64 synthetic = page + TDT_TAILRESTORE + 0xB;
+    memcpy(abi + 10, &synthetic, 8);
+    abi[18] = 0x41; abi[19] = 0x53;
+    abi[20] = 0xFF; abi[21] = 0x24; abi[22] = 0x25;
+    { u32 a = (u32)(page + TDT_ORIG); memcpy(abi + 23, &a, 4); }
+    u8 *restore = pg + TDT_TAILRESTORE;
+    restore[0] = 0x49; restore[1] = 0xF7; restore[2] = 0xD7;
+    restore[3] = 0x4C; restore[4] = 0x87; restore[5] = 0x3C;
+    restore[6] = 0x24; restore[7] = 0xC3;
+    *(volatile u64 *)(pg + TDT_TAILJMP) = page + TDT_TAILABI;
     /* patched tails enter here (TDT_TAILENTRY), NOT the kuser thunk:
      * the tail's rax is a live WINE SSN (run 163: the alloc storm's
      * Alloc-shaped args sit at DIAG[0x18]=ssn, nothing at DIAG[123]=the
@@ -4121,6 +4509,11 @@ static void *gate_preinstall_thread(void *arg)
             gate_tripwire_install();
         }
         gate_segv_reassert();
+        /* resolve KiUserExceptionDispatcher early: the PE ntdll maps
+         * with the game image, beats run long before the first VMP
+         * #UD, and resolving from the signal path is only a fallback */
+        if (!g_kued)
+            vehd_resolve();
         /* the remap-table build and the builder GP NOPs need the game
          * image FULLY mapped (run 134: seen_mz fired while only the
          * header page was up — ntdll invisible to the scan, .text zeros)
@@ -4620,7 +5013,11 @@ static void death_log(const char *what, long code, void *ra)
     if (ra)
         module_of((u64)(uintptr_t)ra, where, sizeof(where));
     fprintf(stderr, "[lpcemu] DEATH-PATH %s(%ld) from %s\n", what, code, where);
-    LOGF("DEATH-PATH %s(%ld) from %s", what, code, where);
+    /* module_of offsets can land mid-segment (last matching mapping
+     * wins); the raw ra resolves the true site against the unix-ntdll
+     * base offline (run 218: _exit(0) after VEHDEL was unresolvable). */
+    LOGF("DEATH-PATH %s(%ld) from %s ra=%llx", what, code, where,
+         (unsigned long long)(uintptr_t)ra);
 }
 
 /* Runs 93-97: the game died SIGSYS on exit(60) with the filter's TRAP
