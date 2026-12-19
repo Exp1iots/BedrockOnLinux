@@ -2427,14 +2427,19 @@ static int build_remap_table(u8 *pg)
          "  (LAYOUT UNEXPECTED — expect idx 123, stub ssn 0x18)");
 
     /* ENGINE tail table (TDT_REMAP2): {game service index -> wine SSN}.
-     * The DRM's 52 trampolines (session 43 live scan, run 262) carry
-     * per-site obfuscated keys; the cookie tree (259 nodes, vals 0..258
-     * dense) returns the game's OWN service index — an alphabetical walk
-     * over the game's private 259-name list, NOT wine's export table and
-     * NOT the 27-record export cache at treeobj+0x28.  Only ABI-identified
-     * services are seeded; everything else stays 0xffff so an unknown
-     * dispatch errors loudly instead of executing a wrong syscall.
-     * Extend via D2_REMAP2="val=NtName,val=NtName,...". */
+     * IDENTITY seeding: the cookie tree's service indices ARE the SSN
+     * domain.  Proven live (run 266): val 24 -> NtAllocateVirtualMemory
+     * (arena alloc 0x1480b08c4; the SSN tail at 0x700001f8 even
+     * special-cases eax==0x18 to round the base), val 25 ->
+     * NtQueryInformationProcess (desc query 0x1480aef30), val 54 ->
+     * NtQuerySystemInformation (module walk), val 80 -> NtProtectVirtual-
+     * Memory (the init's exec-restore loop at 0x147ebda8c passes
+     * PAGE_EXECUTE_READWRITE + &old_protect).  On Windows these dispatches
+     * are plain syscall numbers, so every wine-implemented SSN routes to
+     * itself; indices beyond wine's table stay 0xffff and error loudly.
+     * The named seeds below are kept as a domain cross-check (a mismatch
+     * would disprove the identity model); D2_REMAP2="val=NtName,..."
+     * still overrides individual entries. */
     {
         static const struct { u16 val; const char *name; } seed[] = {
             { 25, "NtQueryInformationProcess" },  /* desc query 0x1480aef30 */
@@ -2446,11 +2451,22 @@ static int build_remap_table(u8 *pg)
         u16 *rt2 = (u16 *)(pg + TDT_REMAP2);
         for (int i = 0; i < 2048; i++)
             rt2[i] = 0xffff;
+        int ident = 0;
+        for (u32 j = 0; j < nn; j++) {
+            if (nstab[j].ssn < 2048) {
+                rt2[nstab[j].ssn] = nstab[j].ssn;
+                ident++;
+            }
+        }
         int seeded = 0;
         for (size_t s = 0; s < sizeof(seed)/sizeof(seed[0]); s++) {
             for (u32 j = 0; j < nn; j++) {
                 if (strcmp(nstab[j].name, seed[s].name) == 0) {
-                    rt2[seed[s].val] = nstab[j].ssn;
+                    if (rt2[seed[s].val] != nstab[j].ssn)
+                        LOGF("remap2: DOMAIN MISMATCH val=%u (%s) "
+                             "abi ssn %#x != identity %#x",
+                             seed[s].val, seed[s].name,
+                             nstab[j].ssn, rt2[seed[s].val]);
                     seeded++;
                     break;
                 }
@@ -2479,9 +2495,9 @@ static int build_remap_table(u8 *pg)
                 }
             }
         }
-        LOGF("remap2: game-domain table seeded %d/%zu ABI services%s "
-             "(val 25 -> %#x)", seeded, sizeof(seed)/sizeof(seed[0]),
-             envn ? " +env" : "", rt2[25]);
+        LOGF("remap2: identity-seeded %d SSNs, %d/%zu ABI seeds checked%s "
+             "(val 25 -> %#x)", ident, seeded,
+             sizeof(seed)/sizeof(seed[0]), envn ? " +env" : "", rt2[25]);
     }
     return 0;
 }
