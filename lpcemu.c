@@ -2730,6 +2730,26 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
     u64 addr = (u64)(uintptr_t)info->si_addr;
     u64 page = g_engine_page;
 
+    /* KUEDRAN (SIGSEGV side): a fault whose rip is inside
+     * KiUserExceptionDispatcher — e.g. the dispatcher's call push
+     * landing on an unmapped delivered frame.  Log before the busy/
+     * engine-page gate so it always shows. */
+    if (g_kued && rip >= g_kued && rip < g_kued + 0x100) {
+        static volatile u64 kuedran_segv;
+        u64 n = __sync_fetch_and_add(&kuedran_segv, 1);
+        u64 krsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+        u64 ra = 0;
+        mem_peek(krsp, &ra, 8);
+        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                "[%d] gate-segv: KUEDRAN #%llu segv rip=%llx rsp=%llx "
+                "[rsp]=%llx addr=%llx err=%llx\n",
+                (int)getpid(), (unsigned long long)n,
+                (unsigned long long)rip, (unsigned long long)krsp,
+                (unsigned long long)ra, (unsigned long long)addr,
+                (unsigned long long)
+                (u64)uc->uc_mcontext.gregs[REG_ERR]);
+    }
+
     if (busy || !page)
         goto fwd;
     /* tamper-revoked execute (run 159): after the tail patch the
@@ -3598,6 +3618,36 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
     ctx = (struct win_context *)(fr + VEHD_CTX);
     ce = (struct win_ctx_ex *)(fr + VEHD_EX);
     rec = (struct win_exc_rec *)(fr + VEHD_REC);
+    /* BOTH VEHDEL fields log BEFORE the frame build: dprintf's stack
+     * usage dips ~0x1300 below the faulting rsp and splashes straight
+     * into the rec area at fr+0x4f0 (offline rig d2_sigret_test.c:
+     * log-after-build delivered REC-CLOBBERED — every delivery handed
+     * dispatch_exception a garbage ExceptionRecord, run 218's _exit(0)
+     * and runs 221-239's unhandled-exception deaths are explained by
+     * it; log-before-build delivers REC-CLEAN).  The memset below
+     * wipes the splash.  [rsp] = the #UD/c5 caller at the faulting
+     * rsp.  efl is the value the rewrite will leave on the sigcontext
+     * (TF|DF|AC cleared).  One bump per delivery (was two). */
+    {
+        u64 n = __sync_fetch_and_add(&g_vehd_cnt, 1);
+        if (n < 20 || (n & 1023) == 0) {
+            u64 ra = 0;
+            u64 efl = (u64)g[REG_EFL] & ~(u64)(0x100 | 0x400 | 0x40000);
+            mem_peek(grsp, &ra, 8);
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-ill: VEHDEL #%llu code=%x rip=%llx rsp=%llx "
+                    "[rsp]=%llx -> frame %llx kued=%llx bv=%llx efl=%llx\n",
+                    (int)getpid(), (unsigned long long)n, code,
+                    (unsigned long long)rip,
+                    (unsigned long long)grsp,
+                    (unsigned long long)ra,
+                    (unsigned long long)fr,
+                    (unsigned long long)g_kued,
+                    (unsigned long long)
+                    (fp ? *(volatile u64 *)(fp + 0x200) : 0),
+                    (unsigned long long)efl);
+        }
+    }
     memset((void *)fr, 0, 0x780);
 
     ctx->rax = g[REG_RAX];   ctx->rcx = g[REG_RCX];
@@ -3646,20 +3696,6 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
     rec->info[1] = info1;
     *(volatile u64 *)(fr + VEHD_MFRAME) = rip;
     *(volatile u64 *)(fr + VEHD_MFRAME + 0x18) = grsp;
-    {
-        u64 n = __sync_fetch_and_add(&g_vehd_cnt, 1);
-        if (n < 20 || (n & 1023) == 0)
-            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
-                    "[%d] gate-ill: VEHDEL #%llu rip=%llx rsp=%llx -> "
-                    "frame %llx kued=%llx bv=%llx\n",
-                    (int)getpid(), (unsigned long long)n,
-                    (unsigned long long)rip,
-                    (unsigned long long)grsp,
-                    (unsigned long long)fr,
-                    (unsigned long long)g_kued,
-                    (unsigned long long)
-                    (fp ? *(volatile u64 *)(fp + 0x200) : 0));
-    }
     /* switch via sigreturn: rip -> dispatcher, rsp -> frame; clear
      * single-step/direction/align on the RESUMED context (wine masks
      * these on the sigcontext, the delivered ctx keeps the raw EFlags
@@ -3667,21 +3703,6 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
     uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)(0x100 | 0x400 | 0x40000);
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)fr;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)g_kued;
-    {
-        u64 n = __sync_fetch_and_add(&g_vehd_cnt, 1);
-        if (n < 20 || (n & 1023) == 0)
-            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
-                    "[%d] gate-ill: VEHDEL #%llu code=%x rip=%llx rsp=%llx -> "
-                    "frame %llx kued=%llx bv=%llx efl=%llx\n",
-                    (int)getpid(), (unsigned long long)n, code,
-                    (unsigned long long)rip,
-                    (unsigned long long)grsp,
-                    (unsigned long long)fr,
-                    (unsigned long long)g_kued,
-                    (unsigned long long)
-                    (fp ? *(volatile u64 *)(fp + 0x200) : 0),
-                    (unsigned long long)(u64)uc->uc_mcontext.gregs[REG_EFL]);
-    }
     return 1;
 }
 
@@ -3695,6 +3716,25 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
     if (!uc)
         goto fwd;
     u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    /* KUEDRAN: a #UD whose rip is inside KiUserExceptionDispatcher
+     * itself.  Counted from the SIGILL side it means the sigreturn
+     * restore of a vehd rewrite DID land (the dispatcher is executing)
+     * — the run-240 mystery question.  Fall through: ntdll PE rips are
+     * outside the game-image deliver range, so the tail/fwd paths
+     * handle it. */
+    if (g_kued && rip >= g_kued && rip < g_kued + 0x100) {
+        static volatile u64 kuedran_ill;
+        u64 n = __sync_fetch_and_add(&kuedran_ill, 1);
+        u64 krsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+        u64 ra = 0;
+        mem_peek(krsp, &ra, 8);
+        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                "[%d] gate-ill: KUEDRAN #%llu ill rip=%llx rsp=%llx "
+                "[rsp]=%llx\n",
+                (int)getpid(), (unsigned long long)n,
+                (unsigned long long)rip, (unsigned long long)krsp,
+                (unsigned long long)ra);
+    }
     if (rip >= 0x140000000ULL && rip < 0x148226000ULL &&
         !g_novehdeliv) {
         if (!g_kued)

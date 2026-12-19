@@ -192,17 +192,42 @@ def probe_one(pid):
         os.kill(pid, signal.SIGCONT)
     except OSError:
         return
-    print("  poll: SIGCONT sent, watching count")
+    # poll: re-walk the list EVERY pass (fresh head flink + node + count
+    # pointer) AND read the originally cached count_addr.  A DRM-side
+    # VEH re-registration moves the node; a poll pinned to a stale node
+    # would sit at 1 forever while the live count climbs (the run-240
+    # count=1 suspect).  A node change prints loudly.
+    print("  poll: SIGCONT sent, watching count (fresh walk + cached addr)")
     last = None
+    last_node = None
+    last_cached = None
     t0 = time.time()
     n = 0
-    while time.time() - t0 < 15:
+    poll_s = float(sys.argv[2]) if len(sys.argv) > 2 else 30.0
+    while time.time() - t0 < poll_s:
         n += 1
         try:
-            c = int.from_bytes(rd(pid, count_addr, 8), "little")
-            if c != last:
-                print(f"  [{time.time()-t0:6.2f}s] count -> {c} (poll {n})")
-                last = c
+            head = rd(pid, list_va, 8)
+            node = int.from_bytes(head[0:8], "little")
+            fresh = None
+            if node != list_va and node:
+                nd = rd(pid, node, 0x18)
+                cnt_ptr = int.from_bytes(nd[0x10:0x18], "little")
+                fresh = (node,
+                         int.from_bytes(rd(pid, cnt_ptr, 8), "little"))
+            cached = int.from_bytes(rd(pid, count_addr, 8), "little")
+            if node != last_node:
+                print(f"  [{time.time()-t0:6.2f}s] poll {n}: first node "
+                      f"-> {node:#x} (was {last_node:#x})")
+                last_node = node
+            if cached != last_cached:
+                print(f"  [{time.time()-t0:6.2f}s] poll {n}: CACHED count "
+                      f"-> {cached}")
+                last_cached = cached
+            if fresh and fresh != last:
+                print(f"  [{time.time()-t0:6.2f}s] poll {n}: FRESH "
+                      f"node={fresh[0]:#x} count -> {fresh[1]}")
+                last = fresh
         except OSError:
             print(f"  [{time.time()-t0:6.2f}s] process gone (poll {n})")
             return
