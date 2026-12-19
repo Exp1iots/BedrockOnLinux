@@ -3612,8 +3612,8 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
     struct win_ctx_ex *ce;
     struct win_exc_rec *rec;
 
-    if (!g_kued || !g_kusd_xsize)
-        return 0;
+    if (!g_kued)
+        return 0;       /* no-xsave hosts deliver with g_kusd_xsize==0 */
     if (grsp <= 0x100000ULL || grsp >= 0x800000000000ULL)
         return 0;
     fr = (grsp - VEHD_CLEAR - 0x780) & ~63ULL;
@@ -3646,7 +3646,8 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
                     (unsigned long long)fr,
                     (unsigned long long)g_kued,
                     (unsigned long long)
-                    (fp ? *(volatile u64 *)(fp + 0x200) : 0),
+                    (fp && g_kusd_xsize ? *(volatile u64 *)(fp + 0x200)
+                                        : 0),
                     (unsigned long long)efl);
         }
     }
@@ -3677,14 +3678,27 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
         memcpy(ctx->fltsave, fp, 0x200);
         ctx->mxcsr = *(u32 *)(ctx->fltsave + 0x18);
         ctx->flags |= 0x100008;  /* FLOATING_POINT */
-        ce->xstate.off = VEHD_XS - VEHD_EX;      /* 0xf0 */
-        ce->xstate.len = g_kusd_xsize;
-        ce->all.len = 0x4d0 + ce->xstate.off + ce->xstate.len;
-        *(volatile u64 *)(fr + VEHD_XS + 8) =
-            g_kusd_compact ? (0x8000000000000000ULL | g_kusd_ext) : 0;
-        vehd_copy_xstate((u8 *)fr + VEHD_XS, fp + 0x200,
-                         *(volatile u64 *)(fp + 0x200));
-        ctx->flags |= 0x100040;  /* XSTATE */
+        if (g_kusd_xsize) {
+            ce->xstate.off = VEHD_XS - VEHD_EX;  /* 0xf0 */
+            ce->xstate.len = g_kusd_xsize;
+            ce->all.len = 0x4d0 + ce->xstate.off + ce->xstate.len;
+            *(volatile u64 *)(fr + VEHD_XS + 8) =
+                g_kusd_compact ? (0x8000000000000000ULL | g_kusd_ext) : 0;
+            vehd_copy_xstate((u8 *)fr + VEHD_XS, fp + 0x200,
+                             *(volatile u64 *)(fp + 0x200));
+            ctx->flags |= 0x100040;  /* XSTATE */
+        } else {
+            /* no extended xstate features on this CPU (KUSD XState all
+             * zero — the qemu64-class model here has no xsave/AVX; the
+             * old session-35 host did): wine context_init_xstate(NULL)
+             * — FXSAVE copied, no blob, no XSTATE flag.  Run 241: the
+             * old !g_kusd_xsize gate refused EVERY delivery on this
+             * host (VEHDEL skip -> fwd -> STUCKPARK, dlseq froze at
+             * 2271). */
+            ce->xstate.off = 0;
+            ce->xstate.len = 25;
+            ce->all.len = 0x4d0 + 24;
+        }
     } else {
         ce->xstate.off = 0;      /* wine context_init_xstate(NULL) */
         ce->xstate.len = 25;
