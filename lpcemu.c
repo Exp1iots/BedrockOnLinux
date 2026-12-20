@@ -1240,11 +1240,10 @@ static const u8 GATE_STUB[20] = {
  *   cmp 0x97e7 (original syscall-gadget)   -> hi16 0x90c3 (bytes c3 90)
  * (hi16 | 0x1725 must equal the cmp constant; 0xca5a -> 0xdf7f passes
  * NEITHER — the old V2 stub sank every dispatch.)
- * Layout:
- *   +00 4c 87 3c 24          xchg [rsp],r15        (un-park tail's xchg)
- *   +04 eb 10                jmp +0x10              (over magic/pad)
+ * Layout (entry xchg is CONDITIONAL as of run 289 — see the cunpark patch
+ * in install_engine; the static bytes below are the pre-289 shape):
+ *   +00 eb 06/jmp            (patched: conditional un-park, +0..+0x15)
  *   +06 <magic b6> <magic b7>
- *   +08 .. +15               pad
  *   +16 3d 00 08 00 00       cmp eax,0x800          (table capacity)
  *   +1b 73 2b                jae error              (+0x48)
  *   +1d 0f b7 04 45 <t32>    movzx eax,word [TDT_REMAP + eax*2]
@@ -1582,6 +1581,8 @@ static int engine_slot_write(u64 val)
 #define TDT_TAILENTRY 0x1f8  /* u64: patched-tail target = the heal stub */
 #define TDT_PARKREG  0x200   /* u64[7]: stuck-park snapshot rip/addr/rax/
                               * rbx/rcx/rdx/rsp (free window to 0x47f) */
+#define TDT_GLOG     0x2b0   /* u64[7]: gate-entry dispatch snapshot:
+                              * ret, arg5, rdx, r9, r10, r8, ssn (glog) */
 /* Run 154: with the tails patched, the game survived AllocConsole (->1)
  * but died silently 11.4s later — a SENT SIGSEGV (no dmesg, no wine
  * unhandled-exception printout, DENYCNT untouched, no NOTERM log), right
@@ -2609,6 +2610,30 @@ static u64 install_engine(void)
     memcpy(pg, GATE_STUB_V3, sizeof(GATE_STUB_V3));
     pg[6] = magic_b6; pg[7] = magic_b7;
     memcpy(pg + 0x21, &taddr, 4);          /* movzx table imm32 */
+    /* Conditional un-park (run 289): the unconditional entry xchg assumed
+     * every arrival had parked its return (tail-heal protocol).  The
+     * encrypted thunks arrive UNPARKED with r15 = the park constant (their
+     * obfuscation carries r15 across the syscall) — the xchg then parked a
+     * live frame: wine saw [rsp]=park as its return slot and read the DRM
+     * retaddr at [rsp+8] as arg5 (every stack arg shifted 8 — run 288's
+     * NtCreateFile SEGV at NULL+0x2c0), and the post-syscall ret landed in
+     * the park spin (STUCKPARK).  Gate the xchg on the parked signature:
+     * only swap when [rsp] IS the park pad; a direct arrival passes
+     * through with [rsp]=retaddr (correct arg layout, clean ret) and r15
+     * still = park.  Bytes +6/+7 (integrity magic) are not touched. */
+    {
+        static const u8 cunpark_pre[6] = { 0xEB,0x06,0x90,0x90,0x90,0x90 };
+        static const u8 cunpark_cmp[14] = {
+            0x48,0x81,0x3C,0x24,          /* cmpq imm32,(%rsp) */
+            0,0,0,0,                      /* park imm32 (runtime) */
+            0x75,0x04,                    /* jne +0x16 (skip xchg) */
+            0x4C,0x87,0x3C,0x24,          /* xchg %r15,(%rsp) */
+        };
+        u32 parkaddr = (u32)(u64)pg + TDT_TAILPARK;
+        memcpy(pg, cunpark_pre, 6);
+        memcpy(pg + 8, cunpark_cmp, 14);
+        memcpy(pg + 0x0c, &parkaddr, 4);
+    }
     /* IDENTITY fallback table at TDT_REMAP.  The game's tree values are
      * NOT wine SSNs: they are the builder's ALPHABETICAL export walk
      * counter (run 133/27: NtAllocateVirtualMemory = index 123, but its
@@ -2677,6 +2702,61 @@ static u64 install_engine(void)
         memcpy(pg + 0x480 + 0x27, &gd, 4);
         gd = (u32)(TDT_ORIG - (0x480 + 0x37));         /* rip-after = pg+0x4b7 */
         memcpy(pg + 0x480 + 0x33, &gd, 4);
+    }
+    /* Gate-entry logger (run 289): the guard's .dispatch now jumps here
+     * first.  Snapshots the dispatch frame into 7 fixed slots (last-writer-
+     * wins; the DRM dispatch path is effectively single-threaded on the
+     * stuck cases we chase):
+     *   GLOG+0x00 [rsp]      = DRM retaddr
+     *   GLOG+0x08 [rsp+0x28] = arg5 (stack args at the syscall point)
+     *   GLOG+0x10 rdx        = arg2
+     *   GLOG+0x18 r9         = arg4
+     *   GLOG+0x20 r10        = arg1
+     *   GLOG+0x28 r8         = arg3
+     *   GLOG+0x30 eax        = remapped SSN (32-bit)
+     * Only r11 + flags are clobbered (both dead at dispatcher entry).
+     * The STUCKPARK handler dumps the slots — run 288's val-85 NtCreateFile
+     * SEGV (wine unix rip 7f097dc073b5 addr 2c0) had no entry snapshot and
+     * the arg state could only be guessed at. */
+    {
+        u32 a;
+        u8 *L = pg + 0x240;
+        int o = 0;
+        L[o++]=0x4C; L[o++]=0x8B; L[o++]=0x1C; L[o++]=0x24;   /* mov r11,[rsp] */
+        a = (u32)(TDT_GLOG - (0x240 + o + 8));                /* rip-after = +0x24c */
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11 */
+        memcpy(L + o, &a, 4); o += 4;
+        L[o++]=0x4C; L[o++]=0x8B; L[o++]=0x5C; L[o++]=0x24; L[o++]=0x28;  /* mov r11,[rsp+0x28] */
+        a = (u32)(TDT_GLOG + 8 - (0x240 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a, 4); o += 4;
+        L[o++]=0x49; L[o++]=0x89; L[o++]=0xD3;                /* mov r11,rdx */
+        a = (u32)(TDT_GLOG + 0x10 - (0x240 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a, 4); o += 4;
+        L[o++]=0x4D; L[o++]=0x89; L[o++]=0xCB;                /* mov r11,r9 */
+        a = (u32)(TDT_GLOG + 0x18 - (0x240 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a, 4); o += 4;
+        L[o++]=0x4D; L[o++]=0x89; L[o++]=0xD3;                /* mov r11,r10 */
+        a = (u32)(TDT_GLOG + 0x20 - (0x240 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a, 4); o += 4;
+        L[o++]=0x4D; L[o++]=0x89; L[o++]=0xC3;                /* mov r11,r8 */
+        a = (u32)(TDT_GLOG + 0x28 - (0x240 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a, 4); o += 4;
+        L[o++]=0x41; L[o++]=0x89; L[o++]=0xC3;                /* mov r11d,eax */
+        a = (u32)(TDT_GLOG + 0x30 - (0x240 + o + 8));
+        L[o++]=0x44; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11d */
+        memcpy(L + o, &a, 4); o += 4;
+        a = (u32)(TDT_ORIG - (0x240 + o + 6));                /* jmp *ORIG */
+        L[o++]=0xFF; L[o++]=0x25;
+        memcpy(L + o, &a, 4); o += 4;
+        /* guard .dispatch (pg+0x4b1) -> glog: same 6-byte slot, E9 rel32 */
+        pg[0x480 + 0x31] = 0xE9;
+        a = (u32)((u64)0x240 - (u64)(0x480 + 0x36));           /* rip-after = pg+0x4b6 */
+        memcpy(pg + 0x480 + 0x32, &a, 4);
     }
     u64 engine = (u64)pg + 0x16;
     /* KUSD is a read-only SHARED wineserver tmpfs mapping at game runtime;
@@ -4557,6 +4637,17 @@ fwd:
                         (unsigned long long)pr[5],
                         (unsigned long long)pr[6],
                         (unsigned long long)(pg + TDT_TAILPARK));
+                {   /* gate-entry snapshot (glog slots): the dispatch frame
+                     * that led into the faulting syscall */
+                    static const char *gl[7] = {
+                        "ret", "arg5", "rdx", "r9", "r10", "r8", "ssn" };
+                    for (int gi = 0; gi < 7; gi++) {
+                        u64 gv = *(volatile u64 *)(pg + TDT_GLOG + 8 * gi);
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "  GLOG %s=%llx\n", gl[gi],
+                                (unsigned long long)gv);
+                    }
+                }
                 uc->uc_mcontext.gregs[REG_RIP] = pg + TDT_TAILPARK;
                 return;
             }
