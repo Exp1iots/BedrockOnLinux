@@ -3646,16 +3646,17 @@ static const struct { u64 a; const char *nm; } regi_sites[] = {
     { 0x147ebf4c9, "REGB"  },   /* registration block entry */
     { 0x147ebf545, "ITER"  },   /* loop iter cmp [rbx],r13 */
     { 0x147ebf558, "INS2"  },   /* INSERT2 call */
-    /* run-282 wedge fix: the desc-query wrapper 0x1480b0480 returns
-     * failure WITHOUT touching its out-struct (rdi), and its caller
-     * (0x147ebdc44) stores the uninitialized stack residue into the
-     * desc cells 0x14b3128f0/f8 unchecked.  Residue ~0x7ffffec7edd8
-     * made the arena base ~140TB; the alloc retry (dd2f, base +=
-     * 0x1001000) left canonical space after one step and marched
-     * forever (TAILN 2e9).  DQFAIL zeroes the out-struct at the shared
-     * fail junction (xor eax,eax) so the cells read 0/0 like the
-     * working runs; MARCH is the in-loop rescue if the cells were
-     * poisoned before arming. */
+    /* run-282 wedge fix, REVERSED by run 310 (DQFAIL-WIN): the desc-
+     * query wrapper 0x1480b0480 returns failure WITHOUT touching its
+     * out-struct (rdi), and its caller (0x147ebdc44) stores it into
+     * the desc cells 0x14b3128f0/f8 unchecked.  Run 282 zeroed the
+     * struct so the cells read 0/0 (killed the ~140TB stack-residue
+     * march) — but session 51 proved the 0/0 cells collapse the
+     * downstream RVA-rebase math (string chain -> dat-path len=0 ->
+     * AFSTAT garbage).  The hit handler now writes the Windows-shaped
+     * query result {ImageBase, SizeOfImage, ImageBase} instead; MARCH
+     * remains the in-loop rescue if the cells were poisoned before
+     * arming. */
     { 0x1480b04f4, "DQFAIL" },  /* wrapper fail junction: zero [rdi..+0x18) */
     { 0x147ebdd2f, "MARCH"  },  /* alloc-retry head: rescue rbx > 4GB */
     /* run 293: L1res (0x1480b1ef0) key-branch + open-fail probes.  L1res
@@ -3805,12 +3806,59 @@ static int regi_trap(ucontext_t *uc)
                  (unsigned long long)rsi, (unsigned long long)rdi,
                  (unsigned long long)rbp, (unsigned long long)r8);
             if (site == 0x1480b04f4) {
-                /* wrapper fail: the DRM's caller will copy whatever is
-                 * in the out-struct into the desc cells — make it 0/0 */
-                static const u64 z[3];
-                regi_pokew(rdi, z, sizeof(z));
-                LOGF("regi: DQFAIL zeroed out-struct @%llx",
-                     (unsigned long long)rdi);
+                /* run 310 DQFAIL-WIN: emulate the Windows query result.
+                 * The wrapper 0x1480b0480's fail junction (its own junk
+                 * int3, skipped by the DRM's VEH) returns WITHOUT
+                 * touching the out-struct (rdi); the caller
+                 * (0x147ebdc49/dc5d) then copies it UNCHECKED into the
+                 * desc cells 0x14b3128f0/f8 — the ONLY writers of those
+                 * cells in the whole DRM text (live-xref scan).  The
+                 * query (0x1480aef30) walks PEB->Ldr for the module
+                 * whose DllBase == [PEB+0x10] and on Windows yields
+                 * {ImageBase, SizeOfImage, EntryPoint}; every consumer
+                 * rebases RVAs against CELL_A (one site hardcodes
+                 * movabs 0x140000000 as the expected base).  The
+                 * run-282 zeroing made the cells 0/0, which collapsed
+                 * that math downstream (string chain -> dat-path len=0
+                 * -> AFSTAT c000001c garbage args) — session 51's
+                 * blocker.  At the junction rbx still holds the
+                 * wrapper's default = the 0x1480b0a3c(0) result =
+                 * [PEB+0x10] = the exe image base (logged
+                 * rbx=140000000 every run).  Write the Windows-shaped
+                 * answer: {rbx, SizeOfImage(exe PE header), rbx}.
+                 * The arena walk is unaffected as a grant (ARENA-FAKE
+                 * matches the 0x1001000 size signature, not the base)
+                 * and MARCH stays armed if the cells ever go bad. */
+                u8 hdr[0x284];
+                u32 soi = 0;
+                if (rbx > 0x10000 && regt_peek(rbx, hdr, sizeof(hdr)) &&
+                    hdr[0] == 'M' && hdr[1] == 'Z') {
+                    u32 e_lfanew;
+                    memcpy(&e_lfanew, hdr + 0x3c, 4);
+                    if (e_lfanew + 0x54 <= sizeof(hdr) &&
+                        !memcmp(hdr + e_lfanew, "PE\0\0", 4))
+                        memcpy(&soi, hdr + e_lfanew + 0x50, 4);
+                }
+                if (!soi)
+                    soi = 0xbdeb000;   /* live-verified 306-308 */
+                {
+                    u64 res[3];
+                    regt_peek(rdi, res, sizeof(res));
+                    LOGF("regi: DQFAIL residue @%llx {%llx %llx %llx}",
+                         (unsigned long long)rdi,
+                         (unsigned long long)res[0],
+                         (unsigned long long)res[1],
+                         (unsigned long long)res[2]);
+                }
+                {
+                    u64 v[3] = { rbx, (u64)soi, rbx };
+                    regi_pokew(rdi, v, sizeof(v));
+                    LOGF("regi: DQFAIL-WIN wrote cells base=%llx "
+                         "size=%llx @%llx",
+                         (unsigned long long)rbx,
+                         (unsigned long long)soi,
+                         (unsigned long long)rdi);
+                }
             } else if (site == 0x147ebdd2f && rbx >= 0x10000000000ULL) {
                 /* alloc-retry marching on a query-derived base: reset
                  * ONLY the base register.  The desc cells stay intact —
