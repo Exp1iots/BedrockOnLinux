@@ -1135,6 +1135,16 @@ static int console_name_fix(OBJECT_ATTRIBUTES *attr)
     return 0;
 }
 
+/* Run 312d dat-open probe statics: snapshot of the first 8 am==0x80100080
+ * NtCreateFile dispatches (the DRM's dat-open access mask), read by the
+ * inspector from /proc/pid/mem — no logging from the dispatch context.
+ * Run 313: slots are per-index (g_dat[8][12]) so earlier dispatches
+ * survive; g_dat2* additionally catches ANY dispatch whose object name
+ * contains "Split" (the dat-open, whatever its access mask), and
+ * g_dat_all counts every wrap entry. */
+volatile u64 g_dat_seq, g_dat[96], g_dat_res[24], g_dat_all;
+volatile u64 g_dat2_seq, g_dat2[12], g_dat2_res[3];
+
 static NTSTATUS wrap_NtCreateFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *attr, void *iosb, void *alloc, u32 fa, u32 sh, u32 disp, u32 opt, void *ea, u32 ealen)
 {
     /* CONOUT$/CONIN$: the game's CRT opens \??\CONOUT$ (console output)
@@ -1147,46 +1157,85 @@ static NTSTATUS wrap_NtCreateFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *
         !g_in_console_alloc)
         console_name_fix(attr);
     NTSTATUS st = 0xC000001C;
-    /* Run 312: the dat-open dispatch provably reaches fn[0x55] (tables
+    /* Run 312d: the dat-open dispatch provably reaches fn[0x55] (tables
      * limit 0x102 > 0x55, impl = this wrap, orig saved at hook time) yet
-     * AFSTAT sees a clean c000001c with the iosb untouched.  Log the DRM
-     * dispatch's arrival here — am==0x80100080 is its exact DesiredAccess
-     * (GENERIC_READ|SYNCHRONIZE|0x80) — plus the orig pointer and the
-     * status it returns.  Without this we cannot tell a wrap-side
-     * failure (orig=0, garbled attrs) from a dispatcher-side refusal. */
+     * AFSTAT sees a clean c000001c with the iosb untouched.  Probe the
+     * DRM dispatch (am==0x80100080, its exact DesiredAccess) WITHOUT any
+     * logging: run 312/312b showed a LOGF here kills the wine chain at
+     * startup (-11 before the game ever registers with lpcemu — this is
+     * the only logging wrapper active under the remap, so the dispatch
+     * context evidently cannot survive fprintf).  The first 8 dispatches
+     * snapshot their args into g_dat_* statics; the inspector reads them
+     * from /proc/pid/mem after the fact.  g_dat_st/g_dat_iosb0/1/*h come
+     * from AFTER the orig call. */
     {
         static volatile int n_dat;
         int dat = (am == 0x80100080);
         u64 origf = hook_orig_by_ssn(0x55);
-        if (!origf)
-            LOGF("DATOPEN orig=0! h=%p am=%x attr=%p iosb=%p", h, am, attr, iosb);
-        if (dat && n_dat < 24) {
-            int w = ++n_dat;
-            u16 ln = 0, mln = 0;
-            const u16 *buf = 0;
-            if (attr && attr->ObjectName) {
-                ln = attr->ObjectName->Length;
-                mln = attr->ObjectName->MaximumLength;
-                buf = (const u16 *)attr->ObjectName->Buffer;
+        __sync_add_and_fetch(&g_dat_all, 1);
+        /* name-based dat-open trigger: scan the first 64 u16s for "Split" */
+        int is_split = 0;
+        if (attr && attr->ObjectName && attr->ObjectName->Buffer &&
+            attr->ObjectName->Length >= 10 && attr->ObjectName->Length <= 0x800) {
+            const u16 *b = (const u16 *)attr->ObjectName->Buffer;
+            int nb = attr->ObjectName->Length / 2;
+            if (nb > 64) nb = 64;
+            for (int i = 0; i + 4 < nb; i++) {
+                if (b[i] == 'S' && b[i+1] == 'p' && b[i+2] == 'l' &&
+                    b[i+3] == 'i' && b[i+4] == 't') { is_split = 1; break; }
             }
-            char nm[100];
-            size_t k = 0;
-            if (buf && ln && ln <= 0x400) {
-                for (; k < sizeof(nm) - 1 && k < (size_t)(ln / 2); k++)
-                    nm[k] = (char)((buf[k] < 0x80) ? buf[k] : '?');
-            }
-            nm[k] = 0;
-            LOGF("DATOPEN #%d h=%p am=%x attr=%p OA{L=%x ML=%x buf=%p '%s'} "
-                 "iosb=%p alloc=%p fa=%x sh=%x disp=%x opt=%x ea=%p eal=%x orig=%llx",
-                 w, h, am, attr, ln, mln, buf, nm, iosb, alloc,
-                 fa, sh, disp, opt, ea, ealen, (unsigned long long)origf);
+        }
+        if (is_split) {
+            volatile u64 *S = g_dat2;
+            __sync_add_and_fetch(&g_dat2_seq, 1);
+            S[0] = (u64)(uintptr_t)h;
+            S[1] = am;
+            S[2] = (u64)(uintptr_t)attr;
+            S[3] = attr ? attr->Length : 0;
+            S[4] = (attr && attr->ObjectName) ?
+                   (u64)(uintptr_t)attr->ObjectName : 0;
+            S[5] = (attr && attr->ObjectName) ? attr->ObjectName->Length : 0;
+            S[6] = (attr && attr->ObjectName) ?
+                   (u64)(uintptr_t)attr->ObjectName->Buffer : 0;
+            S[7] = (u64)(uintptr_t)iosb;
+            S[8] = (u64)(uintptr_t)alloc;
+            S[9] = ((u64)fa << 32) | sh;
+            S[10] = ((u64)disp << 32) | opt;
+            S[11] = (u64)(uintptr_t)origf;
             st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, void *, u32, u32, u32, u32, void *, u32))
                   origf)(h, am, attr, iosb, alloc, fa, sh, disp, opt, ea, ealen);
-            u32 ios = 0, ioin = 0;
-            if (iosb) { u32 *q = (u32 *)iosb; ios = q[0]; ioin = q[1]; }
-            LOGF("DATOPEN #%d -> %x (iosb=%08x %08x *h=%p)", w, st, ios, ioin,
-                 h ? *h : 0);
+            g_dat2_res[0] = (u32)st;
+            g_dat2_res[1] = iosb ? *(volatile u32 *)iosb : 0;
+            g_dat2_res[2] = h ? *(volatile u64 *)h : 0;
             return st;
+        }
+        if (dat && n_dat < 8) {
+            int w = __sync_add_and_fetch(&n_dat, 1);
+            if (w >= 1 && w <= 8) {
+                volatile u64 *S = g_dat + (u64)(w - 1) * 12;
+                S[0] = (u64)(uintptr_t)h;
+                S[1] = am;
+                S[2] = (u64)(uintptr_t)attr;
+                S[3] = attr ? attr->Length : 0;
+                S[4] = (attr && attr->ObjectName) ?
+                       (u64)(uintptr_t)attr->ObjectName : 0;
+                S[5] = (attr && attr->ObjectName) ?
+                       attr->ObjectName->Length : 0;
+                S[6] = (attr && attr->ObjectName) ?
+                       (u64)(uintptr_t)attr->ObjectName->Buffer : 0;
+                S[7] = (u64)(uintptr_t)iosb;
+                S[8] = (u64)(uintptr_t)alloc;
+                S[9] = ((u64)fa << 32) | sh;
+                S[10] = ((u64)disp << 32) | opt;
+                S[11] = (u64)(uintptr_t)origf;
+                st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, void *, u32, u32, u32, u32, void *, u32))
+                      origf)(h, am, attr, iosb, alloc, fa, sh, disp, opt, ea, ealen);
+                volatile u64 *R = g_dat_res + (u64)(w - 1) * 3;
+                R[0] = (u32)st;
+                R[1] = iosb ? *(volatile u32 *)iosb : 0;
+                R[2] = h ? *(volatile u64 *)h : 0;
+                return st;
+            }
         }
     }
     st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, void *, u32, u32, u32, u32, void *, u32))
@@ -3353,6 +3402,8 @@ static volatile int g_regtc_state;     /* 0 off, 1 guarded, 2 tracing, 3 done */
 static void regt_step(ucontext_t *uc);
 static int regt_segv(ucontext_t *uc, siginfo_t *info);
 static int regi_trap(ucontext_t *uc);
+static int dyni_trap(ucontext_t *uc);
+static volatile int dyni_on;
 static volatile int regi_on;
 static void regi_arm(void);
 
@@ -3368,6 +3419,8 @@ static void gate_trap_handler(int sig, siginfo_t *info, void *uctx_)
     rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
     /* regi int3 probes: consumed hits stop the trap walk here */
     if (regi_on && regi_trap(uc))
+        return;
+    if (dyni_on && dyni_trap(uc))
         return;
     if (g_regtc_state == 2) {
         regt_step(uc);           /* consumes: TF re-set or cleared inside */
@@ -3834,6 +3887,132 @@ static void regi_strobj(u64 obj, const char *tag)
          (unsigned long long)f[1], (unsigned long long)f[2], s);
 }
 
+/* ---- dyni: runtime-address one-shot int3 probes (run 314) ----
+ * The dat-open dispatch (ssn 0x55) passes the V3 remap (GLOG written
+ * with ssn=0x55, run 313) but never reaches wrap_NtCreateFile
+ * (g_dat2_seq=0) yet returns clean c000001c.  Two silent reject sites
+ * bracket the gap:
+ *   P2 = engine pg+0x48   — the V3 stub's own refuse (raw >= 0x800 or
+ *                           REMAP2 word 0xffff); firing means the
+ *                           REMAP2[0x55]=0x55 read was corrupted in
+ *                           flight or the raw val left the 0x55 domain.
+ *   P1 = [TDT_ORIG]+0x368 — wine's dispatcher limit-reject (mov
+ *                           eax,0xc000001c); firing means the tables/
+ *                           TEB+0x370 selector check failed at dispatch
+ *                           time despite reading sane at rest.
+ * Armed lazily from the PRETK regi hit (immediately before the dat-
+ * open's NtCreateFile thunk call) so no probe byte ever sits in wine's
+ * text during early boot (run 312: activity in the dispatch context
+ * kills the wine chain).  Re-armed up to 12 hits: the dat-open sits in
+ * the DRM's 0xff-retry loop, and other DRM dispatches may share the
+ * reject paths. */
+typedef struct {
+    u64 a;
+    u8 orig;
+    volatile int armed;
+    int hits;
+} dyni_t;
+static dyni_t dyni_p1, dyni_p2;
+static volatile int dyni_on;
+
+#define DYNI_MAXHITS 12
+
+static void dyni_arm_one(const char *nm, dyni_t *p, u64 a)
+{
+    u8 chk = 0;
+    if (!a || p->armed || p->hits >= DYNI_MAXHITS)
+        return;
+    if (!regt_peek(a, &chk, 1))
+        return;
+    if (chk == 0xcc)
+        return;
+    p->a = a;
+    p->orig = chk;
+    regi_write(a, 0xcc);
+    chk = 0;
+    regt_peek(a, &chk, 1);
+    if (chk != 0xcc) {
+        LOGF("dyni: %s patch verify fail @%llx (%02x)", nm,
+             (unsigned long long)a, chk);
+        return;
+    }
+    p->armed = 1;
+    dyni_on = 1;
+    LOGF("dyni: armed %s @%llx orig=%02x", nm,
+         (unsigned long long)a, chk);
+}
+
+static void dyni_arm(void)
+{
+    u64 pg = g_engine_page;
+    u64 orig;
+    if (!pg)
+        return;
+    dyni_arm_one("P2-v3refuse", &dyni_p2, pg + 0x48);
+    orig = *(volatile u64 *)(pg + TDT_ORIG);
+    if (orig)
+        dyni_arm_one("P1-dispreject", &dyni_p1, orig + 0x368);
+}
+
+static int dyni_trap(ucontext_t *uc)
+{
+    u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    u64 site = rip - 1;
+    dyni_t *p = NULL;
+    const char *nm = "";
+    if (dyni_p1.armed && dyni_p1.a == site) {
+        p = &dyni_p1;
+        nm = "P1-dispreject";
+    } else if (dyni_p2.armed && dyni_p2.a == site) {
+        p = &dyni_p2;
+        nm = "P2-v3refuse";
+    }
+    if (!p)
+        return 0;
+    p->armed = 0;
+    regi_write(site, p->orig);
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)site;
+    p->hits++;
+    {
+        u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+        u64 st[6];
+        u64 lim = 0;
+        regt_peek(rsp, st, sizeof(st));
+        if (p == &dyni_p1) {
+            u64 r13 = (u64)uc->uc_mcontext.gregs[REG_R13];
+            if (r13 > 0x10000)
+                regt_peek(r13 + 0x10, &lim, 8);
+        }
+        LOGF("dyni: HIT %s #%d rax=%llx rbx=%llx rcx=%llx rdx=%llx "
+             "rsi=%llx rdi=%llx rbp=%llx r8=%llx r9=%llx r10=%llx "
+             "r11=%llx r13=%llx lim=%llx st=%llx/%llx/%llx/%llx/%llx/%llx",
+             nm, p->hits,
+             (unsigned long long)uc->uc_mcontext.gregs[REG_RAX],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_RBX],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_RCX],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_RDX],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_RSI],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_RDI],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_RBP],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_R8],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_R9],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_R10],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_R11],
+             (unsigned long long)uc->uc_mcontext.gregs[REG_R13],
+             (unsigned long long)lim,
+             (unsigned long long)st[0], (unsigned long long)st[1],
+             (unsigned long long)st[2], (unsigned long long)st[3],
+             (unsigned long long)st[4], (unsigned long long)st[5]);
+    }
+    if (p->hits < DYNI_MAXHITS) {
+        regi_write(site, 0xcc);
+        p->armed = 1;
+    } else {
+        LOGF("dyni: %s maxhits, disarmed", nm);
+    }
+    return 1;
+}
+
 static int regi_trap(ucontext_t *uc)
 {
     u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
@@ -3972,6 +4151,42 @@ static int regi_trap(ucontext_t *uc)
                     u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
                     u64 f[2], io[2];
                     u32 sa[3];
+                    /* run 314: the dispatch snapshot still holds THIS
+                     * dat-open's frame at post-thunk time (nothing
+                     * else dispatches in between) — G2LOG[5] is the
+                     * raw val the DRM fed the V3 gate. */
+                    {
+                        u64 pg = g_engine_page;
+                        if (pg) {
+                            u64 gs[7], g2[7];
+                            int gi;
+                            for (gi = 0; gi < 7; gi++) {
+                                gs[gi] = g2[gi] = 0;
+                                regt_peek(pg + TDT_GLOG + 8 * gi,
+                                          &gs[gi], 8);
+                                regt_peek(pg + TDT_G2LOG + 8 * gi,
+                                          &g2[gi], 8);
+                            }
+                            LOGF("regi: AFSTAT GLOG ret=%llx a5=%llx "
+                                 "rdx=%llx r9=%llx r10=%llx r8=%llx "
+                                 "ssn=%llx G2 rsp=%llx r10=%llx rdx=%llx "
+                                 "r9=%llx r8=%llx raw=%llx r15=%llx",
+                                 (unsigned long long)gs[0],
+                                 (unsigned long long)gs[1],
+                                 (unsigned long long)gs[2],
+                                 (unsigned long long)gs[3],
+                                 (unsigned long long)gs[4],
+                                 (unsigned long long)gs[5],
+                                 (unsigned long long)gs[6],
+                                 (unsigned long long)g2[0],
+                                 (unsigned long long)g2[1],
+                                 (unsigned long long)g2[2],
+                                 (unsigned long long)g2[3],
+                                 (unsigned long long)g2[4],
+                                 (unsigned long long)g2[5],
+                                 (unsigned long long)g2[6]);
+                        }
+                    }
                     s[0] = 0;
                     regt_peek(rbp - 0x61, f, sizeof(f));
                     if (f[0] && f[0] < 0x400)
@@ -4058,6 +4273,10 @@ static int regi_trap(ucontext_t *uc)
                 } else if (regi_sites[i].a == 0x1480af6f3) {
                     u64 oa[4], f[2], io[2];
                     char us[0x61];
+                    /* run 314: arm the dispatch-gap probes NOW — the
+                     * very next thing this thread does is enter the
+                     * V3/dispatcher chain for the dat-open. */
+                    dyni_arm();
                     oa[0] = oa[1] = oa[2] = oa[3] = 0;
                     regt_peek(rbp - 0x51, oa, sizeof(oa));
                     f[0] = f[1] = 0;
