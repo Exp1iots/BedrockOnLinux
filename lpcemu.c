@@ -6396,6 +6396,20 @@ static void tail_heal_install(u8 *pg)
     { u32 a = (u32)(page + TDT_FAKECNT); memcpy(c + n, &a, 4); } n += 4;
     c[n++] = 0x31; c[n++] = 0xC0;                         /* xor eax,eax */
     c[n++] = 0xC3;                                        /* ret: STATUS_SUCCESS */
+    /* run 305 .probe: the DRM dispatches val 0x18 with rdx=NULL (no
+     * BaseAddress cell at all — an alloc probe).  On Windows the
+     * kernel's arg probe fails and the syscall returns c0000005; the
+     * DRM treats any error as the probe's answer.  .adone used to
+     * forward this to the raw tail and wine's impl faulted writing
+     * *rdx=0 (run 305: FWD faults addr=0 rip in the unix ntdll,
+     * DERAILREJECT storm -> STUCKPARK).  Return the probe's expected
+     * status here instead of forwarding.  Lives in the 0x1be-0x1cf gap
+     * (the stub ends at 0x1be; the park pad starts at 0x1d0); jzA1's
+     * rel8 reaches it (0x7a).  Deliberately NOT c0000022 (.deny): the
+     * DRM could read access-denied on an alloc as tampering. */
+    int probe = n;
+    c[n++] = 0xB8; c[n++] = 0x05; c[n++] = 0x00; c[n++] = 0x00; c[n++] = 0xC0;
+    c[n++] = 0xC3;                                        /* mov eax,c0000005; ret */
     { u32 v = term_ssn; memcpy(c + cmpT + 1, &v, 4); }
     { u32 v = thrd_ssn; memcpy(c + cmpH + 1, &v, 4); }
     /* run 163: the cmp OPCODES were never written — the reserved byte
@@ -6412,13 +6426,13 @@ static void tail_heal_install(u8 *pg)
     c[jb1] = 0xEB; c[jb1 + 1] = (u8)(tbl - (jb1 + 2));
     c[jb2] = 0xEB; c[jb2 + 1] = (u8)(tbl - (jb2 + 2));
     c[jneA] = 0x75; c[jneA + 1] = (u8)(adone - (jneA + 2));
-    c[jzA1] = 0x74; c[jzA1 + 1] = (u8)(adone - (jzA1 + 2));
+    c[jzA1] = 0x74; c[jzA1 + 1] = (u8)(probe - (jzA1 + 2));
     c[jzA2] = 0x74; c[jzA2 + 1] = (u8)(adone - (jzA2 + 2));
     c[jzA3] = 0x74; c[jzA3 + 1] = (u8)(adone - (jzA3 + 2));
     c[jzF1] = 0x74; c[jzF1 + 1] = (u8)(adone - (jzF1 + 2));
     c[jneF2] = 0x75; c[jneF2 + 1] = (u8)(adone - (jneF2 + 2));
     c[jf]   = 0xEB; c[jf + 1]   = (u8)(fake - (jf + 2));
-    if (n != 0xBE) {
+    if (n != 0xC4) {
         LOGF("tail-heal: stub build len %d unexpected", n);
         return;
     }
