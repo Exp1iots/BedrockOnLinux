@@ -8039,6 +8039,25 @@ static void vehd_copy_xstate(u8 *dst, u8 *src, u64 mask)
     }
 }
 
+/* Run 443 decode (the DRM VEH body at 0x147ec7c00, target of the
+ * 0x147ec0058 entry jmp): the 0x80000003/0x80000004 branch never reads
+ * the opmap — it runs guard [0x14b3128e0] -> desc-cell DR fixup ->
+ * "VM04 : " telemetry -> nested-key block (0x147ec8392) -> DR consume
+ * at 0x147ec851b (ctx Dr7=0x400, Dr6 B-bits cleared, Dr0-3 zeroed) ->
+ * fabricated marker context (rip=0, rsp=rbp) -> the DRM's own context
+ * post-processor 0x1480b08a0 repairs the continuation before the VEH
+ * returns.  The pipeline is CONTEXT-driven: the VEH validates Dr6 & 0x3ff
+ * and rip-vs-Dr0-3 at 0x147ec84d4-84fb, but the code match alone routes
+ * to the same consume.  So a fabricated #DB delivery replicates the
+ * Windows hit state without any real debug registers (which wine cannot
+ * write on syscall resume anyway — sigreturn restores none).  The d4
+ * canaries are the DR-pipeline sites: on Windows Dr0-3 sit on them, the
+ * #DB fires before the d4 executes, and the VEH consumes the hit; on
+ * wine we fabricate that #DB at the site.  dr[6] layout: dr[0]=Dr0
+ * (ctx+0x48) ... dr[3]=Dr3, dr[4]=Dr6 (0x68), dr[5]=Dr7 (0x70). */
+static volatile u64 g_vehd_dr0, g_vehd_dr6, g_vehd_dr7;
+static volatile int g_vehd_drs;   /* armed by the d4 path, consumed once */
+
 /* Rewrites the sigframe to resume at KiUserExceptionDispatcher over the
  * frame; the kernel's sigreturn performs the switch, which restores the
  * signal mask (a raw rsp switch would leave SIGILL blocked for the
@@ -8124,6 +8143,12 @@ static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
         ctx->fs = (csf >> 32) & 0xffff;
         ctx->ss = (csf >> 48) & 0xffff;
         ctx->ds = ctx->es = ctx->gs = ctx->ss;   /* wine: ds64_sel */
+    }
+    if (g_vehd_drs) {
+        g_vehd_drs = 0;          /* one shot: the d4 path re-arms it */
+        ctx->dr[0] = g_vehd_dr0; /* Dr0 = the trap site (rip) */
+        ctx->dr[4] = g_vehd_dr6; /* Dr6 = B0 hit shape 0xffff0ff1 */
+        ctx->dr[5] = g_vehd_dr7; /* Dr7 = L0 enabled */
     }
     ce->legacy.off = -(s32)0x4d0;
     ce->legacy.len = 0x4d0;
@@ -8360,6 +8385,38 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
                                 (unsigned long long)(rip + len), dn - 1);
                 }
                 return;
+            }
+        }
+        /* Run 443: the d4 canaries are the DR-pipeline sites (the VEH
+         * decode — see the g_vehd_dr* comment).  Deliver the FIRST #UD
+         * at a d4 (d4 ib, 2 bytes) as 0x80000004 with the fabricated DR
+         * context a Windows #DB would carry (Dr0=site, Dr6=B0, Dr7=L0):
+         * the VEH's 3/4 branch consumes it, disarms the context DRs and
+         * hands the continuation to its own post-processor.  Everything
+         * else (1-byte traps, repeats) keeps the c000001d delivery +
+         * D4SKIP backstop.  D2_NOD4DB=1 restores the old behavior. */
+        {
+            static volatile u32 d4db_cnt;
+            u8 db[2] = { 0 };
+            if (!getenv("D2_NOD4DB") && !g_vehd_drs &&
+                mem_peek(rip, db, 2) && db[0] == 0xd4) {
+                g_vehd_dr0 = rip;
+                g_vehd_dr6 = 0xffff0ff1ULL;   /* #DB: B0 hit, B1-3 clean */
+                g_vehd_dr7 = 0x401ULL;        /* L0+LE (the VEH's disarm
+                                               * keeps 0x400 = LE) */
+                g_vehd_drs = 1;
+                {
+                    u32 n = __sync_fetch_and_add(&d4db_cnt, 1);
+                    if (n < 20 || (n & 1023) == 0)
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "[%d] gate-ill: D4DB #%u rip=%llx -> "
+                                "80000004 dr0=rip dr6=ffff0ff1 dr7=401\n",
+                                (int)getpid(), n + 1,
+                                (unsigned long long)rip);
+                }
+                if (vehd_deliver(uc, rip, 0x80000004, 0, 0, 0))
+                    return;
+                g_vehd_drs = 0;   /* delivery skipped — unarm */
             }
         }
         if (vehd_deliver(uc, rip, 0xc000001d, 0, 0, 0))
