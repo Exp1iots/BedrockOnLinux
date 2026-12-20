@@ -1950,6 +1950,16 @@ static int install_dispatcher_thunk(u8 *pg)
         memcpy(t + 0xc5, &r, 4);
         r = (u32)((u64)pg + TDT_ORIG - ((u64)pg + TDT_CODE + 0xcf));
         memcpy(t + 0xcb, &r, 4);
+        /* run 299: OK/FWD jmps -> the dispatch stub at pg+0xa80 (built by
+         * install_engine): arg2 = r11 = rdx (wine's KUSD+0x1000 trampoline
+         * used to set r11; our slot replacement dropped that) + the
+         * TEB+0x370 tables repair.  No ret contract fix needed here: the
+         * wine stub's `call *KUSD+0x1000` leaves [rsp] = stub+31, so the
+         * dispatcher's ret-0xb lands on the stub's own final `ret`. */
+        r = (u32)((u64)pg + 0xa80 - ((u64)pg + TDT_CODE + 0xc1));
+        memcpy(t + 0xbd, &r, 4);
+        r = (u32)((u64)pg + 0xa80 - ((u64)pg + TDT_CODE + 0xcf));
+        memcpy(t + 0xcb, &r, 4);
         r = (u32)((u64)pg + TDT_FAILCNT - ((u64)pg + TDT_CODE + 0xd7));
         memcpy(t + 0xd3, &r, 4);
         r = (u32)((u64)pg + TDT_BADSSNCNT - ((u64)pg + TDT_CODE + 0xff));
@@ -2773,13 +2783,96 @@ static u64 install_engine(void)
         a = (u32)((u64)(uintptr_t)pg + TDT_GLOG + 0x30);
         L[o++]=0x44; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11d */
         memcpy(L + o, &a, 4); o += 4;
-        a = (u32)(TDT_ORIG - (0x240 + o + 6));                /* jmp *ORIG */
+        /* run 299: jmp now targets the DISPATCH-STUB below (pg+0xa00), not
+         * ORIG directly — the dispatcher's return/arg2/tables contract. */
+        a = (u32)((u64)(uintptr_t)pg + 0xa00 - (u64)(0x240 + o + 6));
         L[o++]=0xFF; L[o++]=0x25;
         memcpy(L + o, &a, 4); o += 4;
         /* guard .dispatch (pg+0x4b1) -> glog: same 6-byte slot, E9 rel32 */
         pg[0x480 + 0x31] = 0xE9;
         a = (u32)((u64)0x240 - (u64)(0x480 + 0x36));           /* rip-after = pg+0x4b6 */
         memcpy(pg + 0x480 + 0x32, &a, 4);
+    }
+    /* Gate/DTHUNK DISPATCH-STUB (run 299): wine's __wine_syscall_dispatcher
+     * contract, three parts the bare jmp *[TDT_ORIG] violated:
+     *   (1) RETURN: the dispatcher pops [entry_rsp] and RETs to it MINUS
+     *       0xb (the wine stub's final `ret` sits 11 bytes below its
+     *       `call *KUSD+0x1000`).  The gate's entry_rsp holds the DRM
+     *       wrapper's return (af6ff), so run 298 returned to af6f4 —
+     *       mid-instruction, re-decoding as `mov %esp,%edx; lea
+     *       -0x69(%rbp),%rcx; call d99a0` = the one-core spin loop (glog
+     *       rdx = 0xfec7e470 = rsp's low half, r10/ret identical every
+     *       iteration).  Fix: sub 8, [rsp] = [rsp+8] + 0xb; the
+     *       dispatcher's epilogue rets to the original return with rsp
+     *       exactly at the caller's post-call value.
+     *   (2) ARG2: the dispatcher reads arg2 from R11 (mov %r11,%rsi in
+     *       its impl-call sequence).  Stock wine sets r11 in the
+     *       KUSD+0x1000 trampoline; our dthunk replaced that trampoline
+     *       and never set r11 — every forwarded dispatch passed caller
+     *       garbage as DesiredAccess-class arg2.  Fix: r11 = rdx.
+     *   (3) TABLES: the dispatcher reads [TEB+0x370] as its syscall
+     *       tables base.  The DRM corrupts it to the funcs-array address
+     *       (0x...f15560) instead of the tables (0x...f17280, exp), so
+     *       funcs[ssn] = mid-function bytes and `call *%r12` #GP's.
+     *       Mirror the tail-heal stub's repair (cmp exp, restore, count).
+     * rcx/r11/flags are dead at both entry paths (the gate chain leaves
+     * the d99f9 trampoline in rcx; the wine stub moved arg1 to r10; the
+     * dispatcher overwrites rcx first instruction and r11 = flags). */
+    {
+        u32 a3;
+        u8 *D = pg + 0xa00;                    /* gate stub (free 0xa00..0xbf7) */
+        int q = 0;
+        D[q++]=0x65; D[q++]=0x4C; D[q++]=0x8B; D[q++]=0x1C; D[q++]=0x25;
+        { u32 d = 0x370; memcpy(D + q, &d, 4); } q += 4;      /* mov %gs:0x370,%r11 */
+        D[q++]=0x48; D[q++]=0x8B; D[q++]=0x0C; D[q++]=0x25;
+        a3 = (u32)((u64)(uintptr_t)pg + TDT_TAILEXP);
+        memcpy(D + q, &a3, 4); q += 4;                        /* mov TAILEXP,%rcx */
+        D[q++]=0x4C; D[q++]=0x39; D[q++]=0xD9;                /* cmp %r11,%rcx */
+        D[q++]=0x74; D[q++]=0x11;                             /* je .healed (+17) */
+        D[q++]=0x65; D[q++]=0x48; D[q++]=0x89; D[q++]=0x0C; D[q++]=0x25;
+        { u32 d = 0x370; memcpy(D + q, &d, 4); } q += 4;      /* mov %rcx,%gs:0x370 */
+        D[q++]=0xF0; D[q++]=0xFF; D[q++]=0x04; D[q++]=0x25;
+        a3 = (u32)((u64)(uintptr_t)pg + TDT_TAILCNT);
+        memcpy(D + q, &a3, 4); q += 4;                        /* lock inc TAILCNT */
+        D[q++]=0x48; D[q++]=0x83; D[q++]=0xEC; D[q++]=0x08;  /* sub $0x8,%rsp */
+        D[q++]=0x4C; D[q++]=0x8B; D[q++]=0x5C; D[q++]=0x24; D[q++]=0x08;
+                                                              /* mov 0x8(%rsp),%r11 */
+        D[q++]=0x48; D[q++]=0x83; D[q++]=0xC3; D[q++]=0x0B;  /* add $0xb,%r11 */
+        D[q++]=0x4C; D[q++]=0x89; D[q++]=0x1C; D[q++]=0x24;  /* mov %r11,(%rsp) */
+        D[q++]=0x4C; D[q++]=0x89; D[q++]=0xDA;                /* mov %rdx,%r11 */
+        a3 = (u32)((u64)(uintptr_t)pg + TDT_ORIG -
+                   ((u64)(uintptr_t)pg + 0xa00 + q + 6));
+        D[q++]=0xFF; D[q++]=0x25;
+        memcpy(D + q, &a3, 4); q += 4;                        /* jmp *[TDT_ORIG] */
+        if (q > 0x48)
+            LOGF("dispatch-stub: gate stub len %d unexpected", q);
+
+        D = pg + 0xa80;                        /* dthunk stub */
+        q = 0;
+        D[q++]=0x65; D[q++]=0x4C; D[q++]=0x8B; D[q++]=0x1C; D[q++]=0x25;
+        { u32 d = 0x370; memcpy(D + q, &d, 4); } q += 4;      /* mov %gs:0x370,%r11 */
+        D[q++]=0x48; D[q++]=0x8B; D[q++]=0x0C; D[q++]=0x25;
+        a3 = (u32)((u64)(uintptr_t)pg + TDT_TAILEXP);
+        memcpy(D + q, &a3, 4); q += 4;                        /* mov TAILEXP,%rcx */
+        D[q++]=0x4C; D[q++]=0x39; D[q++]=0xD9;                /* cmp %r11,%rcx */
+        D[q++]=0x74; D[q++]=0x11;                             /* je .healed (+17) */
+        D[q++]=0x65; D[q++]=0x48; D[q++]=0x89; D[q++]=0x0C; D[q++]=0x25;
+        { u32 d = 0x370; memcpy(D + q, &d, 4); } q += 4;      /* mov %rcx,%gs:0x370 */
+        D[q++]=0xF0; D[q++]=0xFF; D[q++]=0x04; D[q++]=0x25;
+        a3 = (u32)((u64)(uintptr_t)pg + TDT_TAILCNT);
+        memcpy(D + q, &a3, 4); q += 4;                        /* lock inc TAILCNT */
+        D[q++]=0x4C; D[q++]=0x89; D[q++]=0xDA;                /* mov %rdx,%r11 */
+        a3 = (u32)((u64)(uintptr_t)pg + TDT_ORIG -
+                   ((u64)(uintptr_t)pg + 0xa80 + q + 6));
+        D[q++]=0xFF; D[q++]=0x25;
+        memcpy(D + q, &a3, 4); q += 4;                        /* jmp *[TDT_ORIG] */
+        if (q > 0x48)
+            LOGF("dispatch-stub: dthunk stub len %d unexpected", q);
+        /* NOTE (run 299): the dthunk OK/FWD jmps are repointed to pg+0xa80
+         * inside install_dispatcher_thunk() — it runs AFTER this function
+         * and would overwrite the rels here.  (No ret fix for that path:
+         * [rsp] there is wine-stub+31, so ret-0xb lands on the stub's own
+         * `ret`.) */
     }
     /* Gate-ENTRY logger (run 291): glog above only sees post-remap
      * dispatches (.dispatch) — runs 289-291 showed it permanently ZERO
@@ -4611,6 +4704,90 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
             }
         }
     }
+    /* run 299 FARHEAL: the allocator's heap-creation (RtlCreateHeap via
+     * the game's lazy-init call site 0x1480ad075) now really executes
+     * (the dispatch-contract fix gives wine's PE stubs a correct r11)
+     * and its HeapBase is the walk's marched candidate — 0x152f530000
+     * in run 299, 1.45TB, never reserved.  The heap-init's first deref
+     * (unix ntdll RtlEnterCriticalSection-ish, cmpq $0,(r13)) faulted
+     * and the FWD->DERAILREJECT net resumed in place 57K times, then
+     * parked (run 299 STUCKPARK).  In run 298 the same creation failed
+     * fast (garbage-arg2 dispatches -> RtlCreateHeap returned NULL ->
+     * the walk abandoned) which is why the walk only surfaced now.
+     * Windows-committed-zero semantics, same trade the ARENAHEAL made:
+     * heal ANY data fault addressed in the marched territory (>= 1TB,
+     * the MARCH threshold) with a fresh RW page, anchor/extend the
+     * arena window on the first heal (which also arms the ARENA-FAKE
+     * and ARENAHEAL for everything that follows), and return so the
+     * faulting instruction re-executes.  rip-agnostic except: not an
+     * execute fault, not the engine page, not the 47-bit garbage zone.
+     * The (rip,addr) STUCKPARK net still catches a heal that fails to
+     * take. */
+    if ((u64)rip != (u64)addr && (u64)addr >= 0x10000000000ULL &&
+        (u64)addr < 0x800000000000ULL &&
+        (page == 0 || rip < page || rip >= page + 0x10000)) {
+        u64 pga = (u64)addr & ~0xfffULL;
+        int mapped = 0, writable = 0;
+        FILE *f = fopen("/proc/self/maps", "r");
+        if (f) {
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                u64 a, b;
+                char perms[8];
+                if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) != 3)
+                    continue;
+                if (pga >= a && pga < b) {
+                    mapped = 1;
+                    writable = (perms[1] == 'w');
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        if (!mapped) {
+            if (mmap((void *)(uintptr_t)pga, 0x1000,
+                     PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                     -1, 0) == (void *)(uintptr_t)pga) {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (!g_arena_lo) {
+                    g_arena_lo = pga;
+                    g_arena_hi = pga + 0x1020000ULL;
+                } else if (pga + 0x1000 > g_arena_hi) {
+                    g_arena_hi = pga + 0x1000 + 0x1020000ULL;
+                }
+                arena_mirror();
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu FARHEAL mmap "
+                            "page %llx (rip=%llx)\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)pga,
+                            (unsigned long long)rip);
+                return;
+            }
+        } else if (!writable) {
+            if (mprotect((void *)(uintptr_t)pga, 0x1000,
+                         PROT_READ | PROT_WRITE) == 0) {
+                u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                if (!g_arena_lo) {
+                    g_arena_lo = pga;
+                    g_arena_hi = pga + 0x1020000ULL;
+                } else if (pga + 0x1000 > g_arena_hi) {
+                    g_arena_hi = pga + 0x1000 + 0x1020000ULL;
+                }
+                arena_mirror();
+                if (n < 20 || (n & 1023) == 0)
+                    dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                            "[%d] gate-segv: fix #%llu FARHEAL mprotect "
+                            "page %llx rw (rip=%llx)\n",
+                            (int)getpid(), (unsigned long long)n,
+                            (unsigned long long)pga,
+                            (unsigned long long)rip);
+                return;
+            }
+        }
+    }
     /* tail-patch dance-half (runs 157-160): a thread inside the notq
      * (P..P+3) when the 7-byte jmp write landed executes P+4.. = the
      * partial bytes 00 10 (add [rax],dl — rax = the SSN, < 0x1000,
@@ -5970,14 +6147,18 @@ static void tail_heal_install(u8 *pg)
      * returns to TAILRESTORE, which undoes the dance and returns to the
      * real wrapper return with the original stack and r15. */
     u8 *abi = pg + TDT_TAILABI;
-    abi[0] = 0x48; abi[1] = 0xF7; abi[2] = 0x14; abi[3] = 0x24;
-    abi[4] = 0x4C; abi[5] = 0x87; abi[6] = 0x3C; abi[7] = 0x24;
-    abi[8] = 0x49; abi[9] = 0xBB;
+    /* run 299: arg2 first — the dispatcher reads arg2 from r11 (the stock
+     * KUSD+0x1000 trampoline's job); the synthetic movabs below overwrites
+     * r11 with the ret trampoline, so set arg2 before the dance. */
+    abi[0] = 0x4C; abi[1] = 0x89; abi[2] = 0xDA;          /* mov %rdx,%r11 */
+    abi[3] = 0x48; abi[4] = 0xF7; abi[5] = 0x14; abi[6] = 0x24;
+    abi[7] = 0x4C; abi[8] = 0x87; abi[9] = 0x3C; abi[10] = 0x24;
+    abi[11] = 0x49; abi[12] = 0xBB;
     u64 synthetic = page + TDT_TAILRESTORE + 0xB;
-    memcpy(abi + 10, &synthetic, 8);
-    abi[18] = 0x41; abi[19] = 0x53;
-    abi[20] = 0xFF; abi[21] = 0x24; abi[22] = 0x25;
-    { u32 a = (u32)(page + TDT_ORIG); memcpy(abi + 23, &a, 4); }
+    memcpy(abi + 13, &synthetic, 8);
+    abi[21] = 0x41; abi[22] = 0x53;
+    abi[23] = 0xFF; abi[24] = 0x24; abi[25] = 0x25;
+    { u32 a = (u32)(page + TDT_ORIG); memcpy(abi + 26, &a, 4); }
     u8 *restore = pg + TDT_TAILRESTORE;
     restore[0] = 0x49; restore[1] = 0xF7; restore[2] = 0xD7;
     restore[3] = 0x4C; restore[4] = 0x87; restore[5] = 0x3C;
