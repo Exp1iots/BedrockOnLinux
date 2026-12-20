@@ -1240,10 +1240,12 @@ static const u8 GATE_STUB[20] = {
  *   cmp 0x97e7 (original syscall-gadget)   -> hi16 0x90c3 (bytes c3 90)
  * (hi16 | 0x1725 must equal the cmp constant; 0xca5a -> 0xdf7f passes
  * NEITHER — the old V2 stub sank every dispatch.)
- * Layout (entry xchg is CONDITIONAL as of run 289 — see the cunpark patch
- * in install_engine; the static bytes below are the pre-289 shape):
- *   +00 eb 06/jmp            (patched: conditional un-park, +0..+0x15)
+ * Layout (the entry xchg is UNCONDITIONAL — run 289 proved it is
+ * load-bearing on the error path, see install_engine):
+ *   +00 4c 87 3c 24          xchg [rsp],r15        (un-park tail's xchg)
+ *   +04 eb 10                jmp +0x10              (over magic/pad)
  *   +06 <magic b6> <magic b7>
+ *   +08 .. +15               pad
  *   +16 3d 00 08 00 00       cmp eax,0x800          (table capacity)
  *   +1b 73 2b                jae error              (+0x48)
  *   +1d 0f b7 04 45 <t32>    movzx eax,word [TDT_REMAP + eax*2]
@@ -2610,30 +2612,19 @@ static u64 install_engine(void)
     memcpy(pg, GATE_STUB_V3, sizeof(GATE_STUB_V3));
     pg[6] = magic_b6; pg[7] = magic_b7;
     memcpy(pg + 0x21, &taddr, 4);          /* movzx table imm32 */
-    /* Conditional un-park (run 289): the unconditional entry xchg assumed
-     * every arrival had parked its return (tail-heal protocol).  The
-     * encrypted thunks arrive UNPARKED with r15 = the park constant (their
-     * obfuscation carries r15 across the syscall) — the xchg then parked a
-     * live frame: wine saw [rsp]=park as its return slot and read the DRM
-     * retaddr at [rsp+8] as arg5 (every stack arg shifted 8 — run 288's
-     * NtCreateFile SEGV at NULL+0x2c0), and the post-syscall ret landed in
-     * the park spin (STUCKPARK).  Gate the xchg on the parked signature:
-     * only swap when [rsp] IS the park pad; a direct arrival passes
-     * through with [rsp]=retaddr (correct arg layout, clean ret) and r15
-     * still = park.  Bytes +6/+7 (integrity magic) are not touched. */
-    {
-        static const u8 cunpark_pre[6] = { 0xEB,0x06,0x90,0x90,0x90,0x90 };
-        static const u8 cunpark_cmp[14] = {
-            0x48,0x81,0x3C,0x24,          /* cmpq imm32,(%rsp) */
-            0,0,0,0,                      /* park imm32 (runtime) */
-            0x75,0x04,                    /* jne +0x16 (skip xchg) */
-            0x4C,0x87,0x3C,0x24,          /* xchg %r15,(%rsp) */
-        };
-        u32 parkaddr = (u32)(u64)pg + TDT_TAILPARK;
-        memcpy(pg, cunpark_pre, 6);
-        memcpy(pg + 8, cunpark_cmp, 14);
-        memcpy(pg + 0x0c, &parkaddr, 4);
-    }
+    /* RUN 289 LESSON: the entry xchg is LOAD-BEARING on the ERROR path.
+     * A run-289 experiment gated it on [rsp]==TDT_TAILPARK; the DRM's
+     * parked frames carry THEIR OWN park gadget (in the DRM blob), so the
+     * test never matched, the xchg was skipped, and a denied dispatch
+     * (c000001c — remap miss under D2_NOIDENT2) returned into the DRM's
+     * tail gadget chain, which notq-jmped through an uninitialized slot
+     * (rip=-1) and wedged the thread in an eternal FWD storm.  With the
+     * unconditional xchg the error ret lands on the park pad spin — a
+     * contained stall the game survives (run 288 reached its val-85 call
+     * through exactly that).  The parked-frame arg layout itself is
+     * handled by the tail's own un-park xchg; the 288 val-85 SEGV is
+     * now suspected to be arg CONTENT (L1res open fail -> stale unistr),
+     * which the glog slots below will decide. */
     /* IDENTITY fallback table at TDT_REMAP.  The game's tree values are
      * NOT wine SSNs: they are the builder's ALPHABETICAL export walk
      * counter (run 133/27: NtAllocateVirtualMemory = index 123, but its
