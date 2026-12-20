@@ -3889,45 +3889,90 @@ static void regi_strobj(u64 obj, const char *tag)
 
 /* ---- dyni: runtime-address one-shot int3 probes (run 314) ----
  * The dat-open dispatch (ssn 0x55) passes the V3 remap (GLOG written
- * with ssn=0x55, run 313) but never reaches wrap_NtCreateFile
- * (g_dat2_seq=0) yet returns clean c000001c.  Two silent reject sites
- * bracket the gap:
- *   P2 = engine pg+0x48   — the V3 stub's own refuse (raw >= 0x800 or
- *                           REMAP2 word 0xffff); firing means the
- *                           REMAP2[0x55]=0x55 read was corrupted in
- *                           flight or the raw val left the 0x55 domain.
- *   P1 = [TDT_ORIG]+0x368 — wine's dispatcher limit-reject (mov
- *                           eax,0xc000001c); firing means the tables/
- *                           TEB+0x370 selector check failed at dispatch
- *                           time despite reading sane at rest.
- * Armed lazily from the PRETK regi hit (immediately before the dat-
- * open's NtCreateFile thunk call) so no probe byte ever sits in wine's
- * text during early boot (run 312: activity in the dispatch context
- * kills the wine chain).  Re-armed up to 12 hits: the dat-open sits in
- * the DRM's 0xff-retry loop, and other DRM dispatches may share the
- * reject paths. */
+ * with ssn=0x55, run 314) but never reaches wrap_NtCreateFile
+ * (g_dat2_seq=0) yet returns clean c000001c.  The wine dispatcher has
+ * exactly ONE c000001c producer (the +0x368 limit reject, on which the
+ * DRM has planted its own int3 over the opcode byte), and P1 on that
+ * site never fired — so the failure happens somewhere between the
+ * glog stub and the dispatcher's impl call.  Probe set (all armed
+ * lazily from the PRETK regi hit so no probe byte sits in wine's text
+ * during early boot — run 312 lesson):
+ *   PG  = pg+0xa00        gate stub entry (post-glog)
+ *   P0  = ORIG+0x000      dispatcher entry
+ *   P5  = ORIG+0x15c      post-limit-check (r12 loaded)
+ *   P3  = ORIG+0x317      hook branch head (TEB+0x380 bit0 set)
+ *   P4h = ORIG+0x348      hook-path call *%r12
+ *   P4d = ORIG+0x1ab      direct-path call *%r12
+ *   P1  = ORIG+0x368      the reject (rax still holds the SSN at cc)
+ *   P2  = pg+0x48         V3 stub refuse (logging; run-314 proven safe)
+ * The dispatch-context sites are SILENT: they push {tag, rax, ret,
+ * rsp} into a ring read from outside via /proc/pid/mem (run 312d
+ * pattern — LOGF inside the dispatch chain kills the wine chain).
+ * The gap between the last firing probe and AFSTAT's c000001c names
+ * the producer. */
 typedef struct {
     u64 a;
     u8 orig;
     volatile int armed;
     int hits;
+    int maxhits;
+    u8 silent;
+    const char *nm;
 } dyni_t;
-static dyni_t dyni_p1, dyni_p2;
+
+#define DYNI_TAG_PG   1
+#define DYNI_TAG_P0   2
+#define DYNI_TAG_P5   3
+#define DYNI_TAG_P3   4
+#define DYNI_TAG_P4H  5
+#define DYNI_TAG_P4D  6
+#define DYNI_TAG_P1   7
+#define DYNI_TAG_P2   8
+
+static dyni_t dyni_p1, dyni_p2, dyni_pg, dyni_p0, dyni_p5,
+              dyni_p3, dyni_p4h, dyni_p4d;
+static dyni_t *const dyni_all[] = {
+    &dyni_pg, &dyni_p0, &dyni_p5, &dyni_p3,
+    &dyni_p4h, &dyni_p4d, &dyni_p1, &dyni_p2,
+};
 static volatile int dyni_on;
 
-#define DYNI_MAXHITS 12
+/* silent hit ring: read from outside (nm g_dyni_ring/g_dyni_ring_seq,
+ * base = first r--p mapping of lpcemu.so) */
+#define DYNI_RINGN 128
+struct dyni_rec {
+    u32 tag;
+    u32 seq;
+    u64 rax;
+    u64 ret;
+    u64 rsp;
+};
+static volatile struct dyni_rec g_dyni_ring[DYNI_RINGN];
+static volatile u32 g_dyni_ring_seq;
 
-static void dyni_arm_one(const char *nm, dyni_t *p, u64 a)
+#define DYNI_MAXHITS 12          /* logging probes */
+#define DYNI_MAXHITS_SILENT 200000
+
+static void dyni_arm_one(dyni_t *p, const char *nm, u64 a, u8 silent)
 {
     u8 chk = 0;
-    if (!a || p->armed || p->hits >= DYNI_MAXHITS)
+    if (!a || p->armed || p->hits >= p->maxhits)
         return;
     if (!regt_peek(a, &chk, 1))
         return;
-    if (chk == 0xcc)
-        return;
     p->a = a;
     p->orig = chk;
+    p->nm = nm;
+    p->silent = silent;
+    if (chk == 0xcc) {
+        /* already trapped (P1: the DRM's planted int3) — arm only the
+         * bookkeeping, the byte is already what we want */
+        p->armed = 1;
+        dyni_on = 1;
+        LOGF("dyni: armed %s @%llx (byte already cc)", nm,
+             (unsigned long long)a);
+        return;
+    }
     regi_write(a, 0xcc);
     chk = 0;
     regt_peek(a, &chk, 1);
@@ -3948,10 +3993,17 @@ static void dyni_arm(void)
     u64 orig;
     if (!pg)
         return;
-    dyni_arm_one("P2-v3refuse", &dyni_p2, pg + 0x48);
     orig = *(volatile u64 *)(pg + TDT_ORIG);
-    if (orig)
-        dyni_arm_one("P1-dispreject", &dyni_p1, orig + 0x368);
+    if (!orig)
+        return;
+    dyni_arm_one(&dyni_pg, "PG-gatestub", pg + 0xa00, 1);
+    dyni_arm_one(&dyni_p0, "P0-dispentry", orig + 0x0, 1);
+    dyni_arm_one(&dyni_p5, "P5-postlimit", orig + 0x15c, 1);
+    dyni_arm_one(&dyni_p3, "P3-hookhead", orig + 0x317, 1);
+    dyni_arm_one(&dyni_p4h, "P4h-hookcall", orig + 0x348, 1);
+    dyni_arm_one(&dyni_p4d, "P4d-directcall", orig + 0x1ab, 1);
+    dyni_arm_one(&dyni_p1, "P1-dispreject", orig + 0x368, 1);
+    dyni_arm_one(&dyni_p2, "P2-v3refuse", pg + 0x48, 0);
 }
 
 static int dyni_trap(ucontext_t *uc)
@@ -3959,13 +4011,12 @@ static int dyni_trap(ucontext_t *uc)
     u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
     u64 site = rip - 1;
     dyni_t *p = NULL;
-    const char *nm = "";
-    if (dyni_p1.armed && dyni_p1.a == site) {
-        p = &dyni_p1;
-        nm = "P1-dispreject";
-    } else if (dyni_p2.armed && dyni_p2.a == site) {
-        p = &dyni_p2;
-        nm = "P2-v3refuse";
+    int i;
+    for (i = 0; i < (int)(sizeof(dyni_all) / sizeof(dyni_all[0])); i++) {
+        if (dyni_all[i]->armed && dyni_all[i]->a == site) {
+            p = dyni_all[i];
+            break;
+        }
     }
     if (!p)
         return 0;
@@ -3973,42 +4024,40 @@ static int dyni_trap(ucontext_t *uc)
     regi_write(site, p->orig);
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)site;
     p->hits++;
-    {
+    if (p->silent) {
+        u32 s = __sync_add_and_fetch(&g_dyni_ring_seq, 1);
+        volatile struct dyni_rec *r =
+            &g_dyni_ring[(s - 1) % DYNI_RINGN];
         u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
-        u64 st[6];
-        u64 lim = 0;
-        regt_peek(rsp, st, sizeof(st));
-        if (p == &dyni_p1) {
-            u64 r13 = (u64)uc->uc_mcontext.gregs[REG_R13];
-            if (r13 > 0x10000)
-                regt_peek(r13 + 0x10, &lim, 8);
-        }
+        u64 ra = 0;
+        regt_peek(rsp, &ra, 8);
+        r->tag = (u32)p->nm[0] + ((u32)p->nm[1] << 8);
+        r->seq = s;
+        r->rax = (u64)uc->uc_mcontext.gregs[REG_RAX];
+        r->ret = ra;
+        r->rsp = rsp;
+        __sync_synchronize();
+    } else {
+        u64 st[4];
+        regt_peek((u64)uc->uc_mcontext.gregs[REG_RSP], st, sizeof(st));
         LOGF("dyni: HIT %s #%d rax=%llx rbx=%llx rcx=%llx rdx=%llx "
-             "rsi=%llx rdi=%llx rbp=%llx r8=%llx r9=%llx r10=%llx "
-             "r11=%llx r13=%llx lim=%llx st=%llx/%llx/%llx/%llx/%llx/%llx",
-             nm, p->hits,
+             "r8=%llx r10=%llx r11=%llx st=%llx/%llx/%llx/%llx",
+             p->nm, p->hits,
              (unsigned long long)uc->uc_mcontext.gregs[REG_RAX],
              (unsigned long long)uc->uc_mcontext.gregs[REG_RBX],
              (unsigned long long)uc->uc_mcontext.gregs[REG_RCX],
              (unsigned long long)uc->uc_mcontext.gregs[REG_RDX],
-             (unsigned long long)uc->uc_mcontext.gregs[REG_RSI],
-             (unsigned long long)uc->uc_mcontext.gregs[REG_RDI],
-             (unsigned long long)uc->uc_mcontext.gregs[REG_RBP],
              (unsigned long long)uc->uc_mcontext.gregs[REG_R8],
-             (unsigned long long)uc->uc_mcontext.gregs[REG_R9],
              (unsigned long long)uc->uc_mcontext.gregs[REG_R10],
              (unsigned long long)uc->uc_mcontext.gregs[REG_R11],
-             (unsigned long long)uc->uc_mcontext.gregs[REG_R13],
-             (unsigned long long)lim,
              (unsigned long long)st[0], (unsigned long long)st[1],
-             (unsigned long long)st[2], (unsigned long long)st[3],
-             (unsigned long long)st[4], (unsigned long long)st[5]);
+             (unsigned long long)st[2], (unsigned long long)st[3]);
     }
-    if (p->hits < DYNI_MAXHITS) {
+    if (p->hits < p->maxhits) {
         regi_write(site, 0xcc);
         p->armed = 1;
     } else {
-        LOGF("dyni: %s maxhits, disarmed", nm);
+        LOGF("dyni: %s maxhits, disarmed", p->nm);
     }
     return 1;
 }
