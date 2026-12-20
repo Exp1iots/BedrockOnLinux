@@ -1922,7 +1922,27 @@ static int install_dispatcher_thunk(u8 *pg)
               LOGF("dthunk: dispatch logger at %lx ring=%lx entry->%lx (%dB)",
                    (u64)lg, (u64)ring, (u64)lg, n); }
         }
-        u32 tab = (u32)(u64)(pg + TDT_REMAP);
+        /* RUN 304 ROOT CAUSE (the d4 storm): this movzx read TDT_REMAP -
+         * the run-133 ALPHABETICAL export domain - while the kuser traffic
+         * carries SSN-domain vals.  Proof (run 303, all live): the DLRING
+         * frames are wine-SSN semantics (raw 0x19 = NtQueryInformation-
+         * Process basic-info frame r10=-1/rdx=0/r9=0x30; raw 0x2c = the
+         * terminate the guard denies by SSN); all 6 ABI seeds match SSN
+         * identity (val 25->0x19, 63->0x3f, 54->0x36, 17->0x11, 39->0x27,
+         * 85->0x55); and REMAP[0x55] = LdrRegisterDllNotification (alpha
+         * 85, non-stub -> 0xffff).  So EVERY SSN-val dispatch died
+         * c000001c: the Splitmap-Shipping.dat open (0x55, the AFSTAT
+         * site), the 0x18 allocs, 0x6/0xf.  The .dat never opened, its
+         * registry record never filled, FIND1('Splitmap-Shipping.dat')
+         * missed (live rax=0, nameobj len=0), REGB/ITER/INS2 never fired,
+         * and the registered-traps set/opmap stayed empty sentinels - the
+         * empty registration behind the 100k d4 c000001d storm.  Read
+         * TDT_REMAP2 (the SSN-domain table: NOIDENT2 posture + env seeds,
+         * refreshed by the same build_remap_table beat) instead.  The
+         * alphabetical REMAP stays built but is now unreferenced; the
+         * run-133 canary (alpha 123 -> 0x18) was a coincidental hit from
+         * the superseded model. */
+        u32 tab = (u32)(u64)(pg + TDT_REMAP2);
         memcpy(t + 0xa9, &tab, 4);
         /* rip-relative data slots: disp at start+opcode bytes; rel end = insn end */
         u32 r;
@@ -2342,18 +2362,18 @@ static int g_gate_remap = 1;   /* D2_NOREMAP=1 disables the SSN remap */
 static const u32 PARK_XCHG = 0x243C874CU;            /* 4c 87 3c 24 */
 static const u64 NOP8 = 0x9090909090909090ULL;
 
-/* ---- engine remap tables (run 133/27 + session 43 correction) ------ *
- * TWO dispatch dialects, two tables:
- *  - kuser thunk (TDT_CODE, .shift): the init's direct gate calls carry
- *    WINE-ALPHABETICAL export indices (run 133 canary: NtAllocateVirtual
- *    Memory idx 123 -> stub ssn 0x18).  TDT_REMAP maps that domain.
- *  - engine tail (stub+0x16, entered via [gate_ptr]=engine page): the DRM
- *    trampolines carry their cookie-tree vals — the game's OWN service
- *    indices over a private 259-name list (session 43: tree val 25 =
- *    NtQueryInformationProcess by ABI, while wine-alpha idx 25 is a
- *    non-syscall export; the 27-record name array beside the tree is the
- *    init's export cache, not the service list).  TDT_REMAP2 maps that
- *    domain; ABI-seeded services only, rest 0xffff -> 0xc000001c.
+/* ---- engine remap tables (run 133/27; session 43 correction;
+ *      run 304: ONE dialect) ------------------------------------------ *
+ * RUN 304: both entry paths (kuser thunk TDT_CODE and engine tail
+ * GATE_STUB_V3) now read TDT_REMAP2 - the SSN-domain table.  There is
+ * ONE dispatch dialect: every val the DRM passes is a wine SSN (6/6 ABI
+ * seeds, DLRING frame semantics, the 2c guard firing correctly).  The
+ * old split (TDT_REMAP alphabetical for the kuser, TDT_REMAP2 SSN for
+ * the tail) was run 133's superseded model and silently denied every
+ * kuser dispatch (c000001c) - the empty-registration root cause.  TDT-
+ * _REMAP is still built each beat (the alpha walk is free and keeps the
+ * export inventory) but nothing reads it.
+ *
  * build_remap_table() parses the same PE the game's builder sees (the
  * engine lives in the game process) and fills both.  Returns 0 when the
  * tables are built, -1 when the image wasn't ready (call again from the
