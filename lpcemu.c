@@ -4024,6 +4024,40 @@ static int dyni_trap(ucontext_t *uc)
     }
     if (!p)
         return 0;
+    {
+        u64 rax = (u64)uc->uc_mcontext.gregs[REG_RAX];
+        int want = !p->silent || ((rax & 0xfff) == 0x55);
+        /* P1 is an OBSERVER, not a trap owner: the cc there is the
+         * DRM's own planted int3 and its VEH owns the reject path.
+         * Consuming it (restore/rewind/resume-at-cc) would livelock
+         * and starve the DRM handler.  Record the rax and chain. */
+        if (p == &dyni_p1) {
+            if (want && p->hits < p->maxhits) {
+                u32 s = __sync_add_and_fetch(&g_dyni_ring_seq, 1);
+                volatile struct dyni_rec *r =
+                    &g_dyni_ring[(s - 1) % DYNI_RINGN];
+                u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                u64 ra = 0;
+                regt_peek(rsp, &ra, 8);
+                r->tag = (u32)p->nm[0] + ((u32)p->nm[1] << 8);
+                r->seq = s;
+                r->rax = rax;
+                r->ret = ra;
+                r->rsp = rsp;
+                __sync_synchronize();
+                p->hits++;
+            }
+            return 0;                  /* always chain to wine/DRM VEH */
+        }
+        if (!want) {
+            /* run 318: the dispatcher entry sees EVERY DRM-path
+             * dispatch (200000 hits in minutes).  Non-dat-open
+             * dispatches pass through untouched: re-arm and resume. */
+            p->armed = 1;
+            regi_write(site, 0xcc);
+            return 1;
+        }
+    }
     p->armed = 0;
     regi_write(site, p->orig);
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)site;
