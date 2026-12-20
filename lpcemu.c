@@ -1361,10 +1361,18 @@ static const u8 GATE_STUB_V3[0x4e] = {
     0x74,0x1D,
     0xFF,0x14,0x25,0x00,0x10,0xFE,0x7F,
     0xC3,
-    0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90, 0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90, 0x90,
-    0xB8,0x1C,0x00,0x00,0xC0,
-    0xC3,
+    /* +0x33 refuse logger (run 434): stash the refusing entry index
+     * at pg+0x3a8 and bump the refuse counter at pg+0x3b0, then raise
+     * c000001c.  Reached only via the +0x48 jmp; the success path
+     * (+0x2b call / +0x32 ret) never executes this space.  disp32s
+     * patched at install (base-dependent; defaults assume 0x70000000). */
+    0x89,0x04,0x25,0xA8,0x03,0x00,0x70,          /* mov %eax,[pg+0x3a8] */
+    0xFF,0x05,0xB0,0x03,0x00,0x70,               /* incl [pg+0x3b0] */
+    0xB8,0x1C,0x00,0x00,0xC0,                    /* mov eax,0xc000001c */
+    0xC3,                                        /* ret */
+    0x90,0x90,                                   /* pad to +0x48 */
+    0xEB,0xE9,                                   /* jmp +0x33 */
+    0x90,0x90,0x90,0x90,                         /* old stub pad */
 };
 
 /* Win10 22H2 (build 19045) SSN -> wine stub SSN. Generated from j00ru
@@ -2643,6 +2651,18 @@ static int build_remap_table(u8 *pg)
     memcpy(&aof,    ed + 0x1c, 4);
     memcpy(&aon,    ed + 0x20, 4);
     memcpy(&aoo,    ed + 0x24, 4);
+    /* run 438: a transient zero-content ntdll mapping read nfun/nnames
+     * as 0 — the old flow fell through, returned SUCCESS with an EMPTY
+     * nstab (0/5 ABI seeds, no env seeds, g_reseed empty) and the beat
+     * loop never retried: the gate then refused every DRM dispatch
+     * (85/74/17/6/15 all denied) for the whole run.  Treat an empty
+     * export dir as not-ready like every other transient state. */
+    if (!nnames || !nfun) {
+        if (g_remap_failures++ % 64 == 0)
+            LOGF("remap: ntdll export dir empty (nfun=%u nnames=%u) — retrying",
+                 nfun, nnames);
+        return -1;
+    }
     for (u32 i = 0; i < 2048; i++)
         rt[i] = 0xffff;
     u32 cap = nnames < 2048 ? nnames : 2048;
@@ -3187,6 +3207,14 @@ static u64 install_engine(void)
     memcpy(pg, GATE_STUB_V3, sizeof(GATE_STUB_V3));
     pg[6] = magic_b6; pg[7] = magic_b7;
     memcpy(pg + 0x21, &taddr, 4);          /* movzx table imm32 */
+    {   /* run 434: refuse-logger disp32s — stash at pg+0x3a8 (mov's
+         * disp32 at +0x36), counter at pg+0x3b0 (incl's disp32 at
+         * +0x3c); base-dependent like the movzx imm32 */
+        u32 r1 = (u32)((u64)(uintptr_t)pg + 0x3a8);
+        u32 r2 = (u32)((u64)(uintptr_t)pg + 0x3b0);
+        memcpy(pg + 0x36, &r1, 4);
+        memcpy(pg + 0x3c, &r2, 4);
+    }
     /* RUN 289 LESSON: the entry xchg is LOAD-BEARING on the ERROR path.
      * A run-289 experiment gated it on [rsp]==TDT_TAILPARK; the DRM's
      * parked frames carry THEIR OWN park gadget (in the DRM blob), so the
@@ -4191,6 +4219,25 @@ static void regt_prefill_dir(void)
     LOGF("regt-prefill: state=%s main=%d sib=%d verify=%d "
          "first=%04x n=%zu", empty ? "empty" : "fallback",
          ok1, ok2, vok, (unsigned)chk[0], n);
+    /* run 434: the DQFAIL-fallback path (PG2 e0cb-e0f2) builds its
+     * second-chance lookup3 name from the GLOBAL buffer 0x14b3129c0;
+     * on wine it is never filled (all zero) and the fallback lookup3
+     * (e0ff, rdx=0x14b3129c0) fails -> destroy-nameobj e15c -> jmp 92a
+     * (run 433 trace: the chain aborts before the desc query e302).
+     * Seed the same exe path the nameobj should have carried; gated
+     * on all-zero so a DRM-owned string is never overwritten. */
+    {
+        u16 ncur[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+        if (regt_peek(0x14b3129c0ULL, ncur, sizeof(ncur)) &&
+            !ncur[0] && !ncur[1] && !ncur[2] && !ncur[3] &&
+            !ncur[4] && !ncur[5] && !ncur[6] && !ncur[7]) {
+            int ok3 = regt_poke(0x14b3129c0ULL, w, (n + 1) * 2);
+            LOGF("regt-prefill: fallback-name 0x14b3129c0 seeded ok=%d "
+                 "n=%zu", ok3, n);
+        } else {
+            LOGF("regt-prefill: fallback-name not zero, left alone");
+        }
+    }
     if (ok1 && ok2 && vok)
         g_prefill_done = 1;
 }
@@ -4284,6 +4331,10 @@ static const struct { u64 a; const char *nm; } regi_sites[] = {
 static u8 regi_orig[REGI_NS];
 static volatile u8 regi_armed[REGI_NS];
 static int regi_hits[REGI_NS];
+/* run 434: DQFAIL lazy re-arm (beat loop writes cc; the SIGTRAP
+ * handler must not — rip rewinds to the site itself) */
+static volatile int regi_dqfail_rearm;
+static volatile int regi_dqfail_idx = -1;
 static volatile int regi_on;
 
 static void regi_wstr(u64 addr, char *out, size_t outn)
@@ -4919,6 +4970,7 @@ static int regi_trap(ucontext_t *uc)
                  (unsigned long long)rsi, (unsigned long long)rdi,
                  (unsigned long long)rbp, (unsigned long long)r8);
             if (site == 0x1480b04f4) {
+                regi_dqfail_idx = (int)i;
                 /* run 310 DQFAIL-WIN: emulate the Windows query result.
                  * The wrapper 0x1480b0480's fail junction (its own junk
                  * int3, skipped by the DRM's VEH) returns WITHOUT
@@ -4971,6 +5023,21 @@ static int regi_trap(ucontext_t *uc)
                          (unsigned long long)rbx,
                          (unsigned long long)soi,
                          (unsigned long long)rdi);
+                }
+                /* run 434: the PG1 copy (dc49/dc5d) is unreliable —
+                 * the wrapper's inner thunk chain C5-faults on wine
+                 * (node fn 0x1480b1bc3, C5SKIP2 territory) and the
+                 * pass aborts in the dc02 retry loop before the copy
+                 * runs (run 433: out-struct written, cells stayed
+                 * {blob,0} at the string chain).  desc_seed_dir keeps
+                 * the CELLS at {blob,0} (verified entry-adjust math);
+                 * this out-struct write is what the PG2 pass's own
+                 * query test (e334/e340: base!=0 && size!=0) needs
+                 * when its wrapper call fails post-one-shot. */
+                if (regi_hits[i] < 4) {
+                    regi_dqfail_rearm = 1;
+                    LOGF("regi: DQFAIL rearm queued (hits=%d)",
+                         regi_hits[i]);
                 }
             } else if (site == 0x147ebdd2f && rbx >= 0x10000000000ULL) {
                 /* alloc-retry marching on a query-derived base: reset
@@ -7408,6 +7475,18 @@ fwd:
                                           ci[1] == 0x8B) &&
                         (ci[2] >> 6) == 1)
                         ilen = 4;   /* mov r/m64,r64 / r64,r/m64 */
+                    else if (ci[0] == 0x48 && (ci[1] == 0x89 ||
+                                               ci[1] == 0x8B) &&
+                             (ci[2] >> 6) == 0 &&
+                             (ci[2] & 7) != 4 && (ci[2] & 7) != 5)
+                        ilen = 3;   /* mod=00 [reg],reg / reg,[reg]
+                                     * (run 437: the file-info wrapper
+                                     * out store mov [rbx],rax at
+                                     * 0x1480aff6b — rbx=0xac garbage
+                                     * out ptr from the DRM gadget
+                                     * chain; the query SUCCEEDED, only
+                                     * the copy faulted; skip = wrapper
+                                     * returns 1, the chain proceeds) */
                     else if (ci[0] == 0x48 && ci[1] == 0x83 &&
                              (ci[2] >> 6) == 1)
                         ilen = 5;   /* op r/m64, imm8 */
@@ -7419,6 +7498,20 @@ fwd:
                                      * to vehd_deliver and the KUED's
                                      * bv=0 answer re-faulted it into a
                                      * 337k-delivery loop) */
+                    else if ((ci[0] == 0x89 || ci[0] == 0x8B) &&
+                             (ci[1] >> 6) == 0 &&
+                             (ci[1] & 7) != 4 && (ci[1] & 7) != 5)
+                        ilen = 2;   /* 32-bit mov [reg],reg / reg,[reg]
+                                     * (run 439: the file-BASIC-info
+                                     * wrapper out store mov [rbx],eax
+                                     * at 0x1480afffa — rbx=r9 garbage
+                                     * from the gadget chain; the query
+                                     * SUCCEEDED and the rsi/rdi out
+                                     * stores landed fine; skip = the
+                                     * wrapper returns 1) */
+                    else if ((ci[0] == 0x89 || ci[0] == 0x8B) &&
+                             (ci[1] >> 6) == 1)
+                        ilen = 3;   /* 32-bit mov [reg+disp8],... */
                     if (ilen) {
                         /* run 421: fabricate the loaded value too.  A
                          * skipped 48 8B load leaves the DEST register
@@ -7440,6 +7533,14 @@ fwd:
                             };
                             unsigned reg = (ci[2] >> 3) & 7;
                             uc->uc_mcontext.gregs[reg2greg[reg]] = 0;
+                        } else if (ci[0] == 0x8B) {
+                            /* 32-bit load (no REX): modrm at ci[1] */
+                            static const int reg2greg[8] = {
+                                REG_RAX, REG_RCX, REG_RDX, REG_RBX,
+                                REG_RSP, REG_RBP, REG_RSI, REG_RDI
+                            };
+                            uc->uc_mcontext.gregs[
+                                reg2greg[(ci[1] >> 3) & 7]] = 0;
                         }
                         uc->uc_mcontext.gregs[REG_RIP] =
                             (greg_t)(rip + ilen);
@@ -7479,11 +7580,25 @@ fwd:
                                               ci[1] == 0x8B) &&
                             (ci[2] >> 6) == 1)
                             ilen = 4;
+                        else if (ci[0] == 0x48 && (ci[1] == 0x89 ||
+                                                   ci[1] == 0x8B) &&
+                                 (ci[2] >> 6) == 0 &&
+                                 (ci[2] & 7) != 4 && (ci[2] & 7) != 5)
+                            ilen = 3;   /* mod=00 [reg],reg form (run
+                                         * 437: aff6b out store) */
                         else if (ci[0] == 0x48 && ci[1] == 0x83 &&
                                  (ci[2] >> 6) == 1)
                             ilen = 5;
                         else if (ci[0] == 0xC6 && ci[1] == 0x83)
                             ilen = 7;
+                        else if ((ci[0] == 0x89 || ci[0] == 0x8B) &&
+                                 (ci[1] >> 6) == 0 &&
+                                 (ci[1] & 7) != 4 && (ci[1] & 7) != 5)
+                            ilen = 2;   /* 32-bit mov [reg],reg (run
+                                         * 439: afffa out store) */
+                        else if ((ci[0] == 0x89 || ci[0] == 0x8B) &&
+                                 (ci[1] >> 6) == 1)
+                            ilen = 3;   /* 32-bit mov [reg+disp8],... */
                         if (ilen) {
                             if (ci[0] == 0x48 && ci[1] == 0x8B) {
                                 static const int r2g[8] = {
@@ -7492,6 +7607,13 @@ fwd:
                                 };
                                 uc->uc_mcontext.gregs[
                                     r2g[(ci[2] >> 3) & 7]] = 0;
+                            } else if (ci[0] == 0x8B) {
+                                static const int r2g[8] = {
+                                    REG_RAX, REG_RCX, REG_RDX, REG_RBX,
+                                    REG_RSP, REG_RBP, REG_RSI, REG_RDI
+                                };
+                                uc->uc_mcontext.gregs[
+                                    r2g[(ci[1] >> 3) & 7]] = 0;
                             }
                             uc->uc_mcontext.gregs[REG_RIP] =
                                 (greg_t)(rip + ilen);
@@ -9172,6 +9294,23 @@ static void *gate_preinstall_thread(void *arg)
                 LOGF("remap2: %u garbage entries -> 0xffff",
                      remap2_fixed);
         }
+        /* run 434: gate-refuse visibility.  The GATE_STUB_V3 error path
+         * stashes the refusing entry index at pg+0x3a8 and bumps the
+         * counter at pg+0x3b0; log every change so a c000001c from
+         * 0x70000048 names its index (the lookup3 open died there:
+         * S27149 rip=7000004d rax=c000001c, r12=0x208 = the name-copy
+         * size — the chain's own exe open). */
+        if (engine_page) {
+            static u32 last_refuse;
+            u32 cnt = *(volatile u32 *)(uintptr_t)
+                      (engine_page + 0x3b0);
+            if (cnt != last_refuse) {
+                LOGF("gate-refuse: #%u last-idx=%x", cnt,
+                     *(volatile u32 *)(uintptr_t)
+                     (engine_page + 0x3a8));
+                last_refuse = cnt;
+            }
+        }
         if (engine_page && !g_gp_nop_done) {
             if (builder_gp_nop() == 0)
                 g_gp_nop_done = 1;
@@ -9303,6 +9442,25 @@ static void *gate_preinstall_thread(void *arg)
         /* desc-seed: keep the desc cells holding {DRM blob base, 0}
          * for the PG3 registration's entry adjustment (run 283/285) */
         desc_seed_dir();
+        /* run 434: DQFAIL lazy re-arm — the desc-query wrapper fails
+         * once per pass (blob/PG1/PG2 sites); rescue each pass's out
+         * struct, capped at 4 hits.  Writing cc from the SIGTRAP
+         * handler would re-trap the rewind (rip = the site itself). */
+        if (regi_dqfail_rearm && regi_dqfail_idx >= 0) {
+            regi_dqfail_rearm = 0;
+            {
+                static const u8 sig[2] = { 0x33, 0xc0 };
+                u8 cur[2];
+                if (regt_peek(0x1480b04f4, cur, sizeof(cur)) &&
+                    !memcmp(cur, sig, sizeof(cur))) {
+                    regi_write(0x1480b04f4, 0xcc);
+                    regi_armed[regi_dqfail_idx] = 1;
+                    LOGF("regi: DQFAIL re-armed for the next pass");
+                } else {
+                    LOGF("regi: DQFAIL re-arm skipped (site moved)");
+                }
+            }
+        }
         /* regi: transient int3 probes on the init chain (D2_REGINT3=1;
          * armed once the init's arena is live) */
         regi_arm();
