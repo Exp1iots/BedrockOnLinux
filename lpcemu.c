@@ -1605,8 +1605,9 @@ static int engine_slot_write(u64 val)
  * movabs r11,<epilogue>; push; ret (the image is 3.6GB above the
  * engine page: no rel32).  Clobbers r11/rdx/flags only; rbx (the key),
  * r10 and the stack are preserved. */
-#define TDT_SSNSTUB  0x800   /* stub code (85B, entered via patched miss) */
+#define TDT_SSNSTUB  0x800   /* stub code (97B, entered via patched miss) */
 #define TDT_SSNSLOT  0x8f8   /* u64: stub address (the patch's jmp target) */
+#define TDT_SSNCNT   0x8f0   /* u32: stub fire counter (watcher-visible) */
 #define TDT_SSNTBL   0x900   /* 16 x {u64 key; u32 ssn; u32 pad}, 0x900-0xa00 */
 #define SSN_TBLN     16
 /* Run 154: with the tails patched, the game survived AllocConsole (->1)
@@ -3525,7 +3526,8 @@ static const struct { u64 a; const char *nm; } regi_sites[] = {
     { 0x1480ae171, "BHS"   },
     { 0x1480ae347, "BCC"   },
     { 0x1480d9a05, "STG2"  },
-    { 0x1480d9a4d, "GATEJ" },
+    /* GATEJ site dropped with its sig: 0x1480d9a4d was a bad decode
+     * and a CC there would corrupt mid-instruction bytes. */
 };
 #define REGI_NS (sizeof(regi_sites) / sizeof(regi_sites[0]))
 static u8 regi_orig[REGI_NS];
@@ -3627,7 +3629,6 @@ static int regi_trap(ucontext_t *uc)
             u64 rdi = (u64)uc->uc_mcontext.gregs[REG_RDI];
             u64 rbp = (u64)uc->uc_mcontext.gregs[REG_RBP];
             u64 r8 = (u64)uc->uc_mcontext.gregs[REG_R8];
-            u64 r10_ = (u64)uc->uc_mcontext.gregs[REG_R10];
             LOGF("regi: HIT %s #%d rax=%llx rbx=%llx rcx=%llx rdx=%llx "
                  "rsi=%llx rdi=%llx rbp=%llx r8=%llx",
                  regi_sites[i].nm, regi_hits[i] + 1,
@@ -3742,12 +3743,6 @@ static int regi_trap(ucontext_t *uc)
                 } else if (regi_sites[i].a == 0x1480d9a05) {
                     LOGF("regi: STG2 carried_rax=%llx",
                          (unsigned long long)rax);
-                } else if (regi_sites[i].a == 0x1480d9a4d) {
-                    u64 g = 0;
-                    regt_peek(0x14ae76f45, &g, 8);
-                    LOGF("regi: GATEJ r10=%llx gate=%llx",
-                         (unsigned long long)r10_,
-                         (unsigned long long)g);
                 }
             }
         }
@@ -3755,7 +3750,7 @@ static int regi_trap(ucontext_t *uc)
         /* TLK/TLR re-arm: the lookup runs once per service; a single
          * sample would show only the first (seed) key.  Re-arm in
          * place (the CC write races at worst one sample) up to 8. */
-        if (regi_hits[i] < 8 &&
+        if (regi_hits[i] < 16 &&
             (regi_sites[i].a == 0x1480b1745 ||
              regi_sites[i].a == 0x1480b178b)) {
             regi_write(site, 0xcc);
@@ -3801,7 +3796,11 @@ static void regi_arm(void)
             { 0x1480ae171, { 0x48, 0x8b, 0x44, 0x24, 0x78 }, 5 },
             { 0x1480ae347, { 0xe8, 0x04, 0xe9, 0x31, 0xfc }, 5 },
             { 0x1480d9a05, { 0xe8, 0x01, 0x00, 0x00, 0x00 }, 5 },
-            { 0x1480d9a4d, { 0xff, 0x25, 0xf2, 0xd5, 0xd9, 0x02 }, 6 },
+            /* GATEJ dropped (run 295): the summary's 0x1480d9a4d was a
+             * bad decode — the real gate jmps are at 0x1480d99e8 /
+             * 0x1480d9abe (ff 25 rel32 -> [0x14ae76fe0]); the wrong
+             * sig never matched and the all-or-nothing gate kept the
+             * WHOLE probe set off for the whole run. */
         };
         u8 cur[7];
         for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
@@ -3921,8 +3920,14 @@ static void regt_hex(u64 addr, size_t len, const char *tag)
  * the values are right for both worlds. */
 static const struct { u64 key; u32 ssn; const char *nm; } ssn_seed[] = {
     { 0xb8afdc9c5b9995c3ULL, 85, "NtCreateFile" },
-    { 0x8d9ef0a888b359aaULL, 63, "NtReadVirtualMemory" },
-    { 0x780b02e0e62d3bffULL, 25, "NtQueryInformationProcess" },
+    /* run 295 lesson: do NOT seed the desc-query thunks (d9572
+     * NtReadVirtualMemory 0x8d9ef0a888b359aa, d83e4
+     * NtQueryInformationProcess 0x780b02e0e62d3bff).  The desc-query
+     * wrapper 0x1480b0480 is SUPPOSED to fail on wine — the DQFAIL
+     * zeroing + desc-seed {0x147e00000,0} fallback depends on it; a
+     * seeded query that succeeds feeds the arena-base computation
+     * garbage and marches (the run-295 kill sweep).  Add keys ONLY
+     * when the TLK probe shows a thunk that must succeed. */
 };
 
 static void ssnfix_arm(void)
@@ -3980,7 +3985,13 @@ static void ssnfix_arm(void)
         c[n++] = 0xC6; c[n++] = 0x02; c[n++] = 0x01;  /* movb $1,(%rdx) */
         c[n++] = 0xB8; c[n++] = 0xFF; c[n++] = 0xFF;  /* mov $-1,%eax */
         c[n++] = 0xFF; c[n++] = 0xFF;
-        c[n++] = 0x49; c[n++] = 0xBB;              /* .done: movabs r11, exit */
+        c[n++] = 0x48; c[n++] = 0xBA;              /* .done: movabs rdx, cnt */
+        {
+            u64 cnt = (u64)(uintptr_t)pg + TDT_SSNCNT;
+            for (int i = 0; i < 8; i++) c[n++] = (u8)(cnt >> (8 * i));
+        }
+        c[n++] = 0xFF; c[n++] = 0x02;              /* incl (%rdx) */
+        c[n++] = 0x49; c[n++] = 0xBB;              /* movabs r11, exit */
         for (int i = 0; i < 8; i++) c[n++] = (u8)(exitp >> (8 * i));
         c[n++] = 0x41; c[n++] = 0x53;              /* push %r11 */
         c[n++] = 0xC3;                             /* ret */

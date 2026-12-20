@@ -61,12 +61,14 @@ ENG_U64 = {
 ENG_U32 = {
     "TAILDENY": 0x1DC, "TAILCNT": 0x1E0, "TAILN": 0x1E4,
     "LASTSSN": 0x6D8, "DENYCNT": 0x738, "BADSSN": 0x740,
+    "SSNCNT": 0x8F0,
 }
 GAME_U64 = {
     "gate_ptr": 0xAE76FE0, "state_var": 0xB3187C8, "tree_root": 0xB319AD8,
     "fastfail_flag": 0xB318DA0, "init4_ctr": 0xAF76428,
     "init4_fn": 0xAF76430, "arena_g1": 0xB3128F0, "arena_g2": 0xB3128F8,
     "arena_res": 0xB312898, "arena_g4": 0xB312890,
+    "ssn_miss_flag": 0xB319ACD,
 }
 RUNBOOK_ENV = {
     "D2_LPCEMU": "1", "D2_NOWATCH": "1", "D2_NOSTATIC": "1",
@@ -292,10 +294,12 @@ def monitor(pid, freeze_stable, max_wait):
             last_key = key
         if s["t"] % 10 < 1.1:
             log("dlseq=%d tailn=%d taildeny=%d ok=%d fwd=%d deny=%d "
+                "ssn=%d missflag=%d "
                 "state=%s utime=%d gate=%#x root=%#x"
                 % (s["DLSEQ"], s["TAILN"], s["TAILDENY"], s["OKCNT"],
-                   s["FWDCNT"], s["DENYCNT"], s["state"], s["utime"],
-                   s["gate_ptr"], s["tree_root"]))
+                   s["FWDCNT"], s["DENYCNT"], s.get("SSNCNT", -1),
+                   s.get("ssn_miss_flag", -1) & 0xFF, s["state"],
+                   s["utime"], s["gate_ptr"], s["tree_root"]))
         if t > max_wait:
             return "TIMEBOXED", samples
         time.sleep(1.0)
