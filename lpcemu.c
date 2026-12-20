@@ -1375,6 +1375,8 @@ static int mem_poke(u64 addr, const void *buf, size_t len)
  *      works; freezes wineserver's KUSD time updates in this process) */
 #define ENGINE_SLOT     0x7ffe0100ULL
 static volatile u64 g_engine_page;   /* page base; 0 = not installed */
+static u64 g_ssn_tbl;                /* SSN-seed table (mmap'd next to the
+                                      * engine page); 0 = not available */
 
 /* Protection of the region containing addr, from /proc/self/maps, as a
  * PROT_* bitset (-1 if unknown).  Used by slot_write to restore the EXEC
@@ -1599,8 +1601,8 @@ static int engine_slot_write(u64 val)
  * jumps straight to the epilogue 0x1480b178b, so hits never see this)
  * with `ff 24 25 <abs32>` -> jmp [pg+TDT_SSNSLOT]; the slot points at
  * a 67-byte stub at pg+TDT_SSNSTUB that scans a {u64 key; u32 ssn}
- * table at pg+TDT_SSNTBL (free window 0x800-0x1000; the thunk
- * installer's memset starts 0x1000).  Hit -> eax = wine SSN, miss flag
+ * table in a dedicated mmap (g_ssn_tbl; run 306: 253 pairs outgrew the
+ * page's 0x900-0x1000 window).  Hit -> eax = wine SSN, miss flag
  * = 0; miss -> eax = -1, flag = 1 (unchanged semantics).  Exit:
  * movabs r11,<epilogue>; push; ret (the image is 3.6GB above the
  * engine page: no rel32).  Clobbers r11/rdx/flags only; rbx (the key),
@@ -1608,8 +1610,11 @@ static int engine_slot_write(u64 val)
 #define TDT_SSNSTUB  0x800   /* stub code (97B, entered via patched miss) */
 #define TDT_SSNSLOT  0x8f8   /* u64: stub address (the patch's jmp target) */
 #define TDT_SSNCNT   0x8f0   /* u32: stub fire counter (watcher-visible) */
-#define TDT_SSNTBL   0x900   /* 16 x {u64 key; u32 ssn; u32 pad}, 0x900-0xa00 */
-#define SSN_TBLN     16
+/* Run 306: the seed table outgrew the page's 0x900-0x1000 free window
+ * (253 {cookie -> wine SSN} pairs = 4048B), so it lives in its own mmap
+ * right after the engine page (g_ssn_tbl, 0x2000 bytes = 512 entries).
+ * The stub reaches it via movabs (abs64), so the address is free. */
+#define SSN_TBLN     512
 /* Run 154: with the tails patched, the game survived AllocConsole (->1)
  * but died silently 11.4s later — a SENT SIGSEGV (no dmesg, no wine
  * unhandled-exception printout, DENYCNT untouched, no NOTERM log), right
@@ -2655,6 +2660,19 @@ static u64 install_engine(void)
     if (!pg) {
         LOGF("engine: no sub-4GB page available");
         return 0;
+    }
+    /* SSN-seed table (run 306): 253 {cookie -> wine SSN} pairs extracted
+     * from the DRM's own arena descriptor table need 4048B — past the
+     * page's 0x900-0x1000 free window.  mmap 0x2000 right after the
+     * engine page (no MAP_FIXED: whatever comes back works, the stub
+     * reaches it via movabs abs64). */
+    {
+        void *t = mmap((void *)((u64)(uintptr_t)pg + 0x10000), 0x2000,
+                       PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        g_ssn_tbl = (t == MAP_FAILED) ? 0 : (u64)(uintptr_t)t;
+        if (!g_ssn_tbl)
+            LOGF("engine: ssn table mmap failed — ssnfix disabled this run");
     }
     u8 magic_b6 = getenv("D2_NOSTATIC") ? 0xC3 : 0x7F;
     u8 magic_b7 = getenv("D2_NOSTATIC") ? 0x90 : 0xC3;
@@ -4068,16 +4086,279 @@ static void regt_hex(u64 addr, size_t len, const char *tag)
  * live (run 294): the imm64 sits at thunk+0x1b.  Wine SSNs measured
  * from the PE ntdll stubs; all three equal the Win10 1903+ SSNs, so
  * the values are right for both worlds. */
+/* Run 306: the COMPLETE {cookie -> wine SSN} map, extracted live from
+ * the DRM's own arena descriptor table (stride 0x40 at 0x7fffffae8940,
+ * {cookie, ssn, 0, flags 8075..0008/0004, ptrs..., end}; the flags
+ * variants 00080004/7e/00000004 = regular/chunk-header/chunk-tail, the
+ * 9d cells are ASCII strings and were excluded).  Cross-checked: all 5
+ * tree nodes whose SSN >= 6 match; NtCreateFile 0xb8afdc9c5b9995c3 ->
+ * 0x55 matches the working run-295 seed; the storm cookie
+ * 0x8f674e5e100427a7 -> 0x18 (NtAllocateVirtualMemory).  The 3 tree
+ * nodes below 0x06 (SSNs 1/2/5) come from the ABI seed path and are
+ * already in the tree, so they never miss.
+ *
+ * Dispatch policy is NOT set here: the tail gate still indexes REMAP2
+ * with the returned SSN, so under D2_NOIDENT2 only env-seeded SSNs
+ * dispatch and everything else denies — the run-295 poison gate stays
+ * in charge.  The two desc-query cookies (0x8d9ef0a888b359aa -> 0x3f,
+ * 0x780b02e0e62d3bff -> 0x19) are therefore safe to seed HERE but must
+ * stay OUT of any future identity-REMAP2 run (a seeded query that
+ * succeeds feeds the arena-base computation garbage — the run-295 kill
+ * sweep). */
 static const struct { u64 key; u32 ssn; const char *nm; } ssn_seed[] = {
-    { 0xb8afdc9c5b9995c3ULL, 85, "NtCreateFile" },
-    /* run 295 lesson: do NOT seed the desc-query thunks (d9572
-     * NtReadVirtualMemory 0x8d9ef0a888b359aa, d83e4
-     * NtQueryInformationProcess 0x780b02e0e62d3bff).  The desc-query
-     * wrapper 0x1480b0480 is SUPPOSED to fail on wine — the DQFAIL
-     * zeroing + desc-seed {0x147e00000,0} fallback depends on it; a
-     * seeded query that succeeds feeds the arena-base computation
-     * garbage and marches (the run-295 kill sweep).  Add keys ONLY
-     * when the TLK probe shows a thunk that must succeed. */
+    { 0x77f1faf8cca1a131ULL, 0x006 },
+    { 0x3226efc4dc1216fbULL, 0x007 },
+    { 0xb6a7ca3e43c7d937ULL, 0x008 },
+    { 0x47678cfe92416fceULL, 0x009 },
+    { 0xde7a1e6f0dbd0efdULL, 0x00a },
+    { 0x860aa95a4a972b41ULL, 0x00b },
+    { 0xa144e1d399ec0aebULL, 0x00c },
+    { 0xb25c57ceba8c93e0ULL, 0x00d },
+    { 0x7ea19fd98d1b4822ULL, 0x00e },
+    { 0xf3e8ad6acee051a8ULL, 0x00f },
+    { 0x981f7978a8a978c9ULL, 0x010 },
+    { 0x09c9cfe4c649eb07ULL, 0x011 },
+    { 0xba605450db48d8b1ULL, 0x012 },
+    { 0x80d337222c98e73aULL, 0x013 },
+    { 0x37e20c9bd78dd2b8ULL, 0x014 },
+    { 0x9fe37344574527dcULL, 0x015 },
+    { 0x4a5523ff5bc843d4ULL, 0x016 },
+    { 0xccb29a917059c1c4ULL, 0x017 },
+    { 0x8f674e5e100427a7ULL, 0x018 },
+    { 0x780b02e0e62d3bffULL, 0x019 },
+    { 0x8b2deb7367ee4b2aULL, 0x01a },
+    { 0xd14160ec8d67a399ULL, 0x01b },
+    { 0xd06be29c7a486897ULL, 0x01c },
+    { 0xf28ebc40efd1979bULL, 0x01d },
+    { 0x2bb60d6b748fc57aULL, 0x01e },
+    { 0x52ceb676a9b28461ULL, 0x01f },
+    { 0xe020347c5043f0f9ULL, 0x020 },
+    { 0xa875ed1e6ed8971bULL, 0x021 },
+    { 0xd28ccd49784f4959ULL, 0x022 },
+    { 0x4727998371839f29ULL, 0x023 },
+    { 0x08da7b9d45545f0fULL, 0x024 },
+    { 0x413d1b92db5616e1ULL, 0x025 },
+    { 0x2dbac35e43b438feULL, 0x026 },
+    { 0x4ab62395d8591363ULL, 0x027 },
+    { 0x59983af101dc6bb7ULL, 0x028 },
+    { 0x1fbe83647ad47428ULL, 0x029 },
+    { 0x8096cc06bb12e185ULL, 0x02a },
+    { 0x2ba5399b30877dbfULL, 0x02b },
+    { 0x6ac72fccc62393b0ULL, 0x02c },
+    { 0xc1307c5d8e71e7d2ULL, 0x02d },
+    { 0xc9d2574b9dfc8868ULL, 0x02e },
+    { 0xab8977a597f8324bULL, 0x02f },
+    { 0x0827057ff684ff61ULL, 0x030 },
+    { 0xb5bec1000fd7cce0ULL, 0x031 },
+    { 0xbeeaf24a75ae863fULL, 0x032 },
+    { 0x212e501bd8798b9bULL, 0x033 },
+    { 0x85250066ab464adaULL, 0x034 },
+    { 0x285c021aa1e62711ULL, 0x035 },
+    { 0xdc92015fb44d53f2ULL, 0x036 },
+    { 0xa4f7a6d63ca0d35aULL, 0x037 },
+    { 0x47338ea24dc6f605ULL, 0x038 },
+    { 0xe482175cdce02454ULL, 0x039 },
+    { 0x1ecb089189560b04ULL, 0x03a },
+    { 0x16d6773eed777056ULL, 0x03b },
+    { 0x25a055eab8067359ULL, 0x03c },
+    { 0xa71d30767542554dULL, 0x03d },
+    { 0xa92082ce0dc06214ULL, 0x03e },
+    { 0x8d9ef0a888b359aaULL, 0x03f },
+    { 0x144b87c73ec28313ULL, 0x040 },
+    { 0x24a6aed18de4e785ULL, 0x041 },
+    { 0x578469634d0e8bcbULL, 0x042 },
+    { 0xea7d07e4bae3f1ccULL, 0x043 },
+    { 0x978ed42f36b799b6ULL, 0x044 },
+    { 0xab1475252e85712cULL, 0x045 },
+    { 0x49a1bd1d59ad2258ULL, 0x046 },
+    { 0xffd71ce674d31258ULL, 0x047 },
+    { 0xd6c72952e805eeeaULL, 0x048 },
+    { 0xa57df2024aa848feULL, 0x049 },
+    { 0x340c243e405a0986ULL, 0x04a },
+    { 0x2e4797e20554ff0bULL, 0x04b },
+    { 0xd34d3303393eb0c5ULL, 0x04c },
+    { 0xfb3b69f36f527cc8ULL, 0x04d },
+    { 0x661a1c3b913dc212ULL, 0x04e },
+    { 0x9c0f868581046aabULL, 0x04f },
+    { 0xdf89bc4fc698f036ULL, 0x050 },
+    { 0xf6871ed358d1448aULL, 0x051 },
+    { 0x840b27a86cb484d4ULL, 0x052 },
+    { 0x41d40e17b0fa5253ULL, 0x053 },
+    { 0xe2cef9907d279056ULL, 0x054 },
+    { 0xb8afdc9c5b9995c3ULL, 0x055 },
+    { 0x9babee50d323a167ULL, 0x056 },
+    { 0xb987c95931ccc807ULL, 0x057 },
+    { 0xe10390323087f488ULL, 0x058 },
+    { 0xa07e9a820378ab26ULL, 0x059 },
+    { 0xf1ea7f419f9e5aa7ULL, 0x05a },
+    { 0xfad1dbfe2806ff03ULL, 0x05b },
+    { 0x6c2ae65681666c35ULL, 0x05c },
+    { 0x646ab4fc04b11bbaULL, 0x05d },
+    { 0xc27485a34081d80fULL, 0x05e },
+    { 0x778a48769b88ab46ULL, 0x05f },
+    { 0xf3d8ff0b74478475ULL, 0x060 },
+    { 0xa717647c4ee601b5ULL, 0x061 },
+    { 0x40599307b321f256ULL, 0x062 },
+    { 0xefdfe7240bceb051ULL, 0x063 },
+    { 0xfee434d83392228aULL, 0x064 },
+    { 0x3e4062a5001279e0ULL, 0x065 },
+    { 0xe4d2c730e81d95d3ULL, 0x066 },
+    { 0x0646b84de8e02080ULL, 0x067 },
+    { 0xccf7341474b4620cULL, 0x068 },
+    { 0x03c194bb9cc4841bULL, 0x069 },
+    { 0xd11a32c69e30db9eULL, 0x06a },
+    { 0x5a9b8b3fc23e5669ULL, 0x06b },
+    { 0x01fe499520810b63ULL, 0x06c },
+    { 0x5302b875e5af707dULL, 0x06d },
+    { 0x47788bfad6a9ba2aULL, 0x06e },
+    { 0x00d2a3bf63f6b086ULL, 0x06f },
+    { 0xc86aa73ae32ccc8bULL, 0x070 },
+    { 0x1b35ff4d21ee9933ULL, 0x071 },
+    { 0x2aeac0deb2188e38ULL, 0x072 },
+    { 0xdb9ea1dfd3cebc6bULL, 0x073 },
+    { 0x8eddf7d1dab002c1ULL, 0x074 },
+    { 0xd4d561463ac2007aULL, 0x075 },
+    { 0x29b24a62aa1e5ff9ULL, 0x076 },
+    { 0x0ae9cead569c5b61ULL, 0x077 },
+    { 0x0fd849b458be7723ULL, 0x078 },
+    { 0x9b739cee335a5635ULL, 0x079 },
+    { 0x81f5734e342c15b8ULL, 0x07a },
+    { 0xc033a0b04cae4b33ULL, 0x07b },
+    { 0xfa043112714f338dULL, 0x07c },
+    { 0x3cf628d3bd5c05aeULL, 0x07d },
+    { 0x63275b8383ea7f34ULL, 0x07e },
+    { 0xdc64a7ed3d641617ULL, 0x07f },
+    { 0x0d95f6fad1cabab1ULL, 0x080 },
+    { 0x7d21d3b961016408ULL, 0x081 },
+    { 0x3bb1f636b2b76a68ULL, 0x082 },
+    { 0x4a4917fdbbdbb1e2ULL, 0x083 },
+    { 0xb7373247a7b03d11ULL, 0x084 },
+    { 0xa7829e3d7570c21bULL, 0x085 },
+    { 0x36b9ec68fc314630ULL, 0x086 },
+    { 0xf4b8a8d2c3b8393fULL, 0x087 },
+    { 0x6992a10b7edcf961ULL, 0x088 },
+    { 0x8191dd8b07d7ec76ULL, 0x089 },
+    { 0x6d9964d658eae989ULL, 0x08a },
+    { 0x106d0babfce4b1cfULL, 0x08b },
+    { 0x8f31a2d0bdf5e28eULL, 0x08c },
+    { 0x6b5457dc303ea7ebULL, 0x08d },
+    { 0xee164d8452d11c76ULL, 0x08e },
+    { 0xffa4c5e485679e4cULL, 0x08f },
+    { 0xc9f2f6f11f0f1d8eULL, 0x090 },
+    { 0x94ce4035b384cfcdULL, 0x091 },
+    { 0xa1d34f306d687e4eULL, 0x092 },
+    { 0x68dd6aa29c3157e1ULL, 0x093 },
+    { 0x52ed6bc0d066b09fULL, 0x094 },
+    { 0xf8d5c156d7c236d4ULL, 0x095 },
+    { 0x0bb9724f78399a5aULL, 0x096 },
+    { 0xc38eaed7797a6868ULL, 0x097 },
+    { 0xd368d56558fc9b2bULL, 0x098 },
+    { 0xe74eaadb0fde9039ULL, 0x099 },
+    { 0x9e3b6fd3b8b22847ULL, 0x09a },
+    { 0x059950561296ed1cULL, 0x09b },
+    { 0x909c193e4c4a386aULL, 0x09c },
+    { 0xfc38cb7f0cca53c9ULL, 0x09d },
+    { 0x127d5a9ab8178fafULL, 0x09e },
+    { 0x5cb3faf6df023473ULL, 0x09f },
+    { 0x7b26eb1f1d4b351bULL, 0x0a0 },
+    { 0xfe3b93be66028225ULL, 0x0a1 },
+    { 0x554f980ed2cdae36ULL, 0x0a2 },
+    { 0x3b4324278d7aaa6eULL, 0x0a3 },
+    { 0x2b927a6cb93b3a8eULL, 0x0a4 },
+    { 0x2ae41a43cda00a9cULL, 0x0a5 },
+    { 0x3fb545db4dfc4572ULL, 0x0a6 },
+    { 0x90434dcbb2e4608eULL, 0x0a7 },
+    { 0x404cd932da6fab0eULL, 0x0a8 },
+    { 0x209ed1fae090d27fULL, 0x0a9 },
+    { 0x55ca54aca96415f2ULL, 0x0aa },
+    { 0x888cbc7d9cbd0df1ULL, 0x0ab },
+    { 0x00fd37d407086d62ULL, 0x0ac },
+    { 0x7d4d6d6060a74ce7ULL, 0x0ad },
+    { 0x9a5cf396e1f55202ULL, 0x0ae },
+    { 0x754d78260c9a5920ULL, 0x0af },
+    { 0xd58e473afd48f2e7ULL, 0x0b0 },
+    { 0xcc96aea57c06b8caULL, 0x0b1 },
+    { 0x6f068c511cde71feULL, 0x0b2 },
+    { 0xedb2f3369fc593edULL, 0x0b3 },
+    { 0x4f1d7412a4c0b5e6ULL, 0x0b4 },
+    { 0x40314ab7052b9e62ULL, 0x0b5 },
+    { 0xe3406fb3f822c9c6ULL, 0x0b6 },
+    { 0x54e4b57d7e10a2e7ULL, 0x0b7 },
+    { 0x5fd1c669b10e45f9ULL, 0x0b8 },
+    { 0xe9b3a02c74e8f5f8ULL, 0x0b9 },
+    { 0x91b6df4a8422e683ULL, 0x0ba },
+    { 0x706844025e4b0213ULL, 0x0bb },
+    { 0x77af62373ab963abULL, 0x0bc },
+    { 0xf5238be7f6a991e9ULL, 0x0bd },
+    { 0x632282c2c188128dULL, 0x0be },
+    { 0x1d399a33c00e2435ULL, 0x0bf },
+    { 0xb0bdea6c41ff1865ULL, 0x0c0 },
+    { 0x95bc4ae8f36eabccULL, 0x0c1 },
+    { 0xff344c99db6e2cdeULL, 0x0c2 },
+    { 0x92dfbfcea42ab70eULL, 0x0c3 },
+    { 0x1fde6a7ef7fef227ULL, 0x0c4 },
+    { 0x92b9d415c7b6e382ULL, 0x0c5 },
+    { 0xe643d012b60e71c4ULL, 0x0c6 },
+    { 0x8bf7221eb340ba42ULL, 0x0c7 },
+    { 0x92b5eeb12ebf4b68ULL, 0x0c8 },
+    { 0x85b253b8e1c1a9edULL, 0x0c9 },
+    { 0x5fd6d4da244dec0dULL, 0x0ca },
+    { 0x91b8c56bab64a9fcULL, 0x0cb },
+    { 0xb54a95b65499f9f1ULL, 0x0cc },
+    { 0xd46d67aebeca8871ULL, 0x0cd },
+    { 0x371436ff677c72fdULL, 0x0ce },
+    { 0xc08c3a8e56cbf95eULL, 0x0cf },
+    { 0xe6bfed1ba9e10d8bULL, 0x0d0 },
+    { 0xb3f201b38d0da962ULL, 0x0d1 },
+    { 0xd88538b8bbcd9d23ULL, 0x0d2 },
+    { 0x50ee47c98ae1a2ebULL, 0x0d3 },
+    { 0xade4138480d8b3c9ULL, 0x0d4 },
+    { 0xcc2cbfafa23468f6ULL, 0x0d5 },
+    { 0x44e4d443c93cc3d0ULL, 0x0d6 },
+    { 0x868ecc276d565f62ULL, 0x0d7 },
+    { 0x2eb05106ccaba866ULL, 0x0d8 },
+    { 0x39f7889b8f750820ULL, 0x0d9 },
+    { 0xef8c59dbe705e73dULL, 0x0da },
+    { 0xb0f23d18b5ce4c47ULL, 0x0db },
+    { 0x7a0a0e972e348591ULL, 0x0dc },
+    { 0x4b18c1307c1dc553ULL, 0x0dd },
+    { 0x93d8e4ff632a1061ULL, 0x0de },
+    { 0xc7fca01e7bba625eULL, 0x0df },
+    { 0xbb7820fb3acad96bULL, 0x0e0 },
+    { 0xeb905e61e86eddb8ULL, 0x0e1 },
+    { 0x4d14ade0a89b25a1ULL, 0x0e2 },
+    { 0xcb701b3f69c27e44ULL, 0x0e3 },
+    { 0xcfce3e1b29360e26ULL, 0x0e4 },
+    { 0xa021fbab13883b76ULL, 0x0e5 },
+    { 0x91c98983edd5c933ULL, 0x0e6 },
+    { 0x43ef73cff75592dfULL, 0x0e7 },
+    { 0x264c026373f37681ULL, 0x0e8 },
+    { 0xa232b7a3290792cbULL, 0x0e9 },
+    { 0x27832c94eec234fdULL, 0x0ea },
+    { 0xe48ce06c17277217ULL, 0x0eb },
+    { 0x3a64491d2e8ce6a5ULL, 0x0ec },
+    { 0x051eb248b8959c06ULL, 0x0ed },
+    { 0x7c4305a0b98dd900ULL, 0x0ee },
+    { 0x707ee4ef5aefc8a9ULL, 0x0ef },
+    { 0x4a50df57d920c6a3ULL, 0x0f0 },
+    { 0x889c94128d216f29ULL, 0x0f1 },
+    { 0x244838ad0a28b59aULL, 0x0f2 },
+    { 0x4b1e4bfc1d63018bULL, 0x0f3 },
+    { 0xfe107060ed2e1bb4ULL, 0x0f4 },
+    { 0xbda6b0370ec616aeULL, 0x0f5 },
+    { 0x0ef2df490814f739ULL, 0x0f6 },
+    { 0x35ff1030918357f5ULL, 0x0f7 },
+    { 0x931e93391c8768b4ULL, 0x0f8 },
+    { 0x3e33221eecdca0fdULL, 0x0f9 },
+    { 0x61ec5571e8df8267ULL, 0x0fa },
+    { 0xea6065fbd8210593ULL, 0x0fb },
+    { 0xac1e2c663ed38e92ULL, 0x0fc },
+    { 0x0d059b7da2a36b23ULL, 0x0fd },
+    { 0xc8fddb631e2d7e25ULL, 0x0fe },
+    { 0xb5066e56ab68cbfbULL, 0x0ff },
+    { 0x3fbc535f420e526fULL, 0x100 },
+    { 0xf41c5b2fed0252dbULL, 0x101 },
+    { 0x84703087374d1535ULL, 0x102 },
 };
 
 static void ssnfix_arm(void)
@@ -4087,6 +4368,8 @@ static void ssnfix_arm(void)
         env_ok = getenv("D2_NOSSNFIX") == NULL;
     if (!env_ok || !g_game_image || !g_engine_page)
         return;
+    if (!g_ssn_tbl)
+        return;                     /* table mmap failed — stay unpatched */
     u8 *pg = (u8 *)(uintptr_t)g_engine_page;
 
     /* patch site + expected bytes: b177f = movb $1,[rip+rel32] */
@@ -4106,7 +4389,7 @@ static void ssnfix_arm(void)
                   ((u32)psig[4] << 16) | ((u32)psig[5] << 24);
         u64 flag = psite + 7 + rel;
         u64 exitp = psite + 12;
-        u64 tbl = (u64)(uintptr_t)pg + TDT_SSNTBL;
+        u64 tbl = g_ssn_tbl;
         u8 *c = pg + TDT_SSNSTUB;
         int n = 0;
         /* NOTE: the flag address (~5.5GB) exceeds disp32 — the flag
@@ -4126,8 +4409,8 @@ static void ssnfix_arm(void)
         c[n++] = 0xEB; c[n++] = 0x22;              /* jmp .done (72) */
         c[n++] = 0x48; c[n++] = 0x83; c[n++] = 0xC2;  /* .next: add $16,%rdx */
         c[n++] = 0x10;
-        c[n++] = 0x81; c[n++] = 0xFA;              /* cmp $256,%edx */
-        c[n++] = 0x00; c[n++] = 0x01; c[n++] = 0x00; c[n++] = 0x00;
+        c[n++] = 0x81; c[n++] = 0xFA;              /* cmp $0x2000,%edx */
+        c[n++] = 0x00; c[n++] = 0x20; c[n++] = 0x00; c[n++] = 0x00;
         c[n++] = 0x0F; c[n++] = 0x82;              /* jb .loop */
         c[n++] = 0xD6; c[n++] = 0xFF; c[n++] = 0xFF; c[n++] = 0xFF;
         c[n++] = 0x48; c[n++] = 0xBA;              /* .miss: movabs rdx, flag */
@@ -4145,11 +4428,11 @@ static void ssnfix_arm(void)
         for (int i = 0; i < 8; i++) c[n++] = (u8)(exitp >> (8 * i));
         c[n++] = 0x41; c[n++] = 0x53;              /* push %r11 */
         c[n++] = 0xC3;                             /* ret */
-        memset(pg + TDT_SSNTBL, 0, SSN_TBLN * 16);
+        memset((void *)(uintptr_t)tbl, 0, SSN_TBLN * 16);
         for (size_t i = 0; i < sizeof(ssn_seed) / sizeof(ssn_seed[0]);
              i++) {
-            *(u64 *)(pg + TDT_SSNTBL + 16 * i) = ssn_seed[i].key;
-            *(u32 *)(pg + TDT_SSNTBL + 16 * i + 8) = ssn_seed[i].ssn;
+            *(u64 *)(tbl + 16 * i) = ssn_seed[i].key;
+            *(u32 *)(tbl + 16 * i + 8) = ssn_seed[i].ssn;
         }
         *(volatile u64 *)(pg + TDT_SSNSLOT) =
             (u64)(uintptr_t)pg + TDT_SSNSTUB;
