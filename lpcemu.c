@@ -3937,9 +3937,11 @@ static dyni_t *const dyni_all[] = {
 };
 static volatile int dyni_on;
 
-/* silent hit ring: read from outside (nm g_dyni_ring/g_dyni_ring_seq,
- * base = first r--p mapping of lpcemu.so) */
+/* silent hit ring: file-backed MAP_SHARED so a deny-storm exit (which
+ * bypasses destructors — run 322) can't take the trace with it; read
+ * from outside via /tmp/d2_dyni_ring.bin even post-mortem */
 #define DYNI_RINGN 128
+#define DYNI_RINGFILE "/tmp/d2_dyni_ring.bin"
 struct dyni_rec {
     u32 tag;
     u32 seq;
@@ -3947,8 +3949,28 @@ struct dyni_rec {
     u64 ret;
     u64 rsp;
 };
-static volatile struct dyni_rec g_dyni_ring[DYNI_RINGN];
+static struct dyni_rec *g_dyni_ring;
 static volatile u32 g_dyni_ring_seq;
+
+static void dyni_ring_setup(void)
+{
+    if (g_dyni_ring)
+        return;
+    int fd = open(DYNI_RINGFILE, O_RDWR | O_CREAT, 0644);
+    if (fd < 0)
+        return;
+    if (ftruncate(fd, DYNI_RINGN * sizeof(struct dyni_rec)) != 0) {
+        close(fd);
+        return;
+    }
+    void *m = mmap(NULL, DYNI_RINGN * sizeof(struct dyni_rec),
+                   PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED)
+        return;
+    memset(m, 0, DYNI_RINGN * sizeof(struct dyni_rec));
+    g_dyni_ring = (struct dyni_rec *)m;
+}
 
 #define DYNI_MAXHITS 12          /* logging probes */
 #define DYNI_MAXHITS_SILENT 200000
@@ -3992,6 +4014,7 @@ static void dyni_arm(void)
 {
     u64 pg = g_engine_page;
     u64 orig;
+    dyni_ring_setup();
     if (!pg)
         return;
     /* engine-page probes: our own RWX page, safe to hold through the
@@ -4032,7 +4055,7 @@ static void dyni_arm_disp(void)
 __attribute__((destructor)) static void dyni_ring_dump(void)
 {
     u32 n;
-    if (!dyni_on || !(n = g_dyni_ring_seq))
+    if (!dyni_on || !g_dyni_ring || !(n = g_dyni_ring_seq))
         return;
     LOGF("dyni: ring dump seq=%u", n);
     for (int i = 0; i < DYNI_RINGN; i++) {
@@ -4071,7 +4094,7 @@ static int dyni_trap(ucontext_t *uc)
          * Consuming it (restore/rewind/resume-at-cc) would livelock
          * and starve the DRM handler.  Record the rax and chain. */
         if (p == &dyni_p1) {
-            if (want && p->hits < p->maxhits) {
+            if (want && g_dyni_ring && p->hits < p->maxhits) {
                 u32 s = __sync_add_and_fetch(&g_dyni_ring_seq, 1);
                 volatile struct dyni_rec *r =
                     &g_dyni_ring[(s - 1) % DYNI_RINGN];
@@ -4102,7 +4125,7 @@ static int dyni_trap(ucontext_t *uc)
     regi_write(site, p->orig);
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)site;
     p->hits++;
-    if (p->silent) {
+    if (p->silent && g_dyni_ring) {
         u32 s = __sync_add_and_fetch(&g_dyni_ring_seq, 1);
         volatile struct dyni_rec *r =
             &g_dyni_ring[(s - 1) % DYNI_RINGN];
