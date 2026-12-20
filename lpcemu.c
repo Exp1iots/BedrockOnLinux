@@ -3964,6 +3964,7 @@ static void dyni_arm_one(dyni_t *p, const char *nm, u64 a, u8 silent)
     p->orig = chk;
     p->nm = nm;
     p->silent = silent;
+    p->maxhits = silent ? DYNI_MAXHITS_SILENT : DYNI_MAXHITS;
     if (chk == 0xcc) {
         /* already trapped (P1: the DRM's planted int3) — arm only the
          * bookkeeping, the byte is already what we want */
