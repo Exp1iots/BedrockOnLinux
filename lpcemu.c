@@ -3950,11 +3950,21 @@ struct dyni_rec {
     u64 ret;
     u64 rsp;
 };
+struct dyni_snap {
+    u64 tdt_orig, tailexp, tailcnt, okcnt, failcnt, fwdcnt, badssn,
+        denycnt, lastssn, dlseq;
+    u64 glog[7];
+    u64 g2log[7];
+    u8 dlring[8 * 32];
+    u16 remap2[8];                /* raw 55,23,63,18,25,85,6,15 */
+    u32 beats;
+};
 struct dyni_shared {
     volatile u64 totals[16];      /* unfiltered hit count per probe idx */
     volatile u32 seq;             /* ring push counter (filtered) */
     u32 pad;
     struct dyni_rec ring[DYNI_RINGN];
+    struct dyni_snap snap;        /* beat-updated engine-page snapshot */
 };
 static struct dyni_shared *g_dyni_sh;
 #define DYNI_RING_RINGOFF (256)
@@ -7536,6 +7546,36 @@ static void *gate_preinstall_thread(void *arg)
         /* dyni: dispatch-gap probes (run 315: also retried from this
          * beat — [TDT_ORIG] can fill AFTER the one-shot PRETK arm) */
         dyni_arm();
+        /* post-mortem snapshot: the deny-storm exit bypasses
+         * destructors (runs 321-324), so the beat copies the engine
+         * counters + dispatch-logger ring into the shared file while
+         * alive — read /tmp/d2_dyni_ring.bin after death */
+        if (g_dyni_sh && engine_page) {
+            u64 pgx = engine_page;
+            struct dyni_snap *s = (struct dyni_snap *)&g_dyni_sh->snap;
+            s->tdt_orig = *(volatile u64 *)(pgx + TDT_ORIG);
+            s->tailexp = *(volatile u64 *)(pgx + TDT_TAILEXP);
+            s->tailcnt = *(volatile u64 *)(pgx + TDT_TAILCNT);
+            s->okcnt = *(volatile u64 *)(pgx + TDT_OKCNT);
+            s->failcnt = *(volatile u64 *)(pgx + TDT_FAILCNT);
+            s->fwdcnt = *(volatile u64 *)(pgx + TDT_FWDCNT);
+            s->badssn = *(volatile u64 *)(pgx + TDT_BADSSNCNT);
+            s->denycnt = *(volatile u64 *)(pgx + TDT_DENYCNT);
+            s->lastssn = *(volatile u64 *)(pgx + TDT_LASTSSN);
+            s->dlseq = *(volatile u64 *)(pgx + TDT_DLSEQ);
+            for (int _i = 0; _i < 7; _i++) {
+                s->glog[_i] = *(volatile u64 *)(pgx + TDT_GLOG + 8 * _i);
+                s->g2log[_i] = *(volatile u64 *)(pgx + TDT_G2LOG + 8 * _i);
+            }
+            memcpy((void *)s->dlring,
+                   (const void *)(pgx + TDT_DLRING), 8 * 32);
+            static const u16 raws[8] =
+                { 0x55, 0x23, 0x63, 0x18, 0x25, 0x85, 0x06, 0x0f };
+            for (int _i = 0; _i < 8; _i++)
+                s->remap2[_i] =
+                    *(volatile u16 *)(pgx + TDT_REMAP2 + raws[_i] * 2);
+            s->beats++;
+        }
         /* ssnfix: seed the DRM SSN-tree miss path (run 295; kill-switch
          * D2_NOSSNFIX) */
         ssnfix_arm();
