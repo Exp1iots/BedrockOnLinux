@@ -3809,6 +3809,7 @@ static void arena_mirror(void)
 /* veh-deliv (game-image exceptions -> Wine PE dispatcher): defined
  * below gate_ill_handler, needed by both handlers */
 static int g_novehdeliv;         /* D2_NOVEHDELIV kill switch */
+static int g_nod4emit;           /* D2_NOD4EMIT kill switch (run 444) */
 static int g_c5skip_off = 1;     /* run 423: C5SKIP suppressed a delivery
                                   * the DRM handles (run 412 proof) —
                                   * default OFF; D2_C5SKIP=1 re-enables */
@@ -7641,6 +7642,56 @@ fwd:
                  * (rip=[rsp], rsp+=8) so the decline block resumes
                  * after its call; unreadable ra falls through to the
                  * stuck-loop detector. */
+                /* Run 444: the DRM VEH ACCEPTED the fabricated 80000004
+                 * (D4DB) — but its accepted-3/4 arm (both codes je
+                 * 0x147ec80d2) unconditionally calls two TRACE emitters
+                 * the DRM leaves encrypted under wine: 0x147e818a8
+                 * ("VM04/VM05 : <field>" strings, 3 call sites in the
+                 * arm) and 0x147e82804 (same emit-then-scrub shape, 3
+                 * sites).  Windows decrypts them before the first DR
+                 * delivery; nothing under wine ever reached them before
+                 * D4DB, so executing the encrypted bytes faults (the
+                 * emitter's 'e7 d2' OUT at 0x147e818a9 -> #GP; 82804's
+                 * garbage data reads) and the VEH decline path
+                 * (0x147ec97a3) with its state byte 1 (anti-debug
+                 * freeze, set on the first decline via 0x147ed0204)
+                 * returns EXCEPTION_CONTINUE_EXECUTION without touching
+                 * the context — 1.4M+ VEHDEL refault storm, same
+                 * (rip,rsp,[rsp]) forever.  Both emitters are pure
+                 * trace output: the return value is ignored at all six
+                 * call sites (each followed by lea+0x1480bb1fc
+                 * zero-scrub of the just-emitted field), so a fault
+                 * with rip inside the blob whose [rsp] return address
+                 * is inside the VEH body (0x147ec7c00-0x147ec9950) is
+                 * that machinery class: emulate the call's return
+                 * (rip=[rsp], rsp+=8, rax=0) and the arm proceeds to
+                 * its scrub + nested-key block.  D2_NOD4EMIT=1 restores
+                 * the plain delivery. */
+                if (!g_nod4emit && rip >= 0x147e00000ULL &&
+                    rip < 0x148100000ULL) {
+                    u64 rsp3 = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                    u64 nra = 0;
+                    if (rsp3 > 0x10000ULL && rsp3 < 0x800000000000ULL &&
+                        mem_peek(rsp3, &nra, 8) &&
+                        nra >= 0x147ec7c00ULL && nra < 0x147ec9950ULL) {
+                        static volatile u32 emit_skips;
+                        u32 en = __sync_fetch_and_add(&emit_skips, 1);
+                        if (en < 20 || (en & 255) == 0)
+                            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                    "[%d] gate-segv: D4EMIT #%u rip=%llx "
+                                    "rsp=%llx ra=%llx (encrypted VEH "
+                                    "trace helper, unwound)\n",
+                                    (int)getpid(), en + 1,
+                                    (unsigned long long)rip,
+                                    (unsigned long long)rsp3,
+                                    (unsigned long long)nra);
+                        uc->uc_mcontext.gregs[REG_RAX] = 0;
+                        uc->uc_mcontext.gregs[REG_RSP] =
+                            (greg_t)(rsp3 + 8);
+                        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)nra;
+                        return;
+                    }
+                }
                 if (rip >= 0x148071110ULL && rip < 0x148071b00ULL) {
                     static volatile u32 dclskips;
                     u32 dcn = __sync_fetch_and_add(&dclskips, 1);
@@ -8537,6 +8588,7 @@ static void gate_segv_install(void)
     g_our_trap.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&g_our_trap.sa_mask);
     g_novehdeliv = getenv("D2_NOVEHDELIV") != NULL;
+    g_nod4emit = getenv("D2_NOD4EMIT") != NULL;
     g_c5skip_off = getenv("D2_C5SKIP") == NULL;   /* run 423: default OFF */
     gate_segv_reassert();
 }
