@@ -4026,9 +4026,32 @@ static void dyni_arm_disp(void)
     dyni_arm_one(&dyni_p1, "P1-dispreject", orig + 0x368, 1);
 }
 
-static int dyni_trap(ucontext_t *uc)
+/* the ring dies with the process (run 321: the deny-storm exit fired
+ * ~700ms after the dat-open and took the trace with it) — flush it to
+ * the log on the way out; exit context is LOGF-safe */
+__attribute__((destructor)) static void dyni_ring_dump(void)
 {
-    u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
+    u32 n;
+    if (!dyni_on || !(n = g_dyni_ring_seq))
+        return;
+    LOGF("dyni: ring dump seq=%u", n);
+    for (int i = 0; i < DYNI_RINGN; i++) {
+        char nm[3];
+        nm[0] = (char)(g_dyni_ring[i].tag & 0xff);
+        nm[1] = (char)(g_dyni_ring[i].tag >> 8);
+        nm[2] = 0;
+        if (!g_dyni_ring[i].seq)
+            continue;
+        LOGF("dyni: ring[%d] %s seq=%u rax=%llx ret=%llx rsp=%llx",
+             i, nm, g_dyni_ring[i].seq,
+             (unsigned long long)g_dyni_ring[i].rax,
+             (unsigned long long)g_dyni_ring[i].ret,
+             (unsigned long long)g_dyni_ring[i].rsp);
+    }
+}
+
+static int dyni_trap(ucontext_t *uc)
+{    u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
     u64 site = rip - 1;
     dyni_t *p = NULL;
     int i;
