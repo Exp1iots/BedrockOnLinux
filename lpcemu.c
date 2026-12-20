@@ -3467,6 +3467,18 @@ static const struct { u64 a; const char *nm; } regi_sites[] = {
      * poisoned before arming. */
     { 0x1480b04f4, "DQFAIL" },  /* wrapper fail junction: zero [rdi..+0x18) */
     { 0x147ebdd2f, "MARCH"  },  /* alloc-retry head: rescue rbx > 4GB */
+    /* run 293: L1res (0x1480b1ef0) key-branch + open-fail probes.  L1res
+     * formats its open name with swprintf(rcx=out,0x208, fmt, arg1, arg2)
+     * where the fmt is built from xor tables: arg2 non-empty -> "%ls<016e>"
+     * "%ls" (7 wchars, al=0x2e), arg2 empty -> "%ls" (3 wchars, al=0x64)
+     * - then OPENS the formatted name via 0x1480af394 (GENERIC_READ, r8=1,
+     * r9=0, arg5=3, arg6=0x80) and returns FALSE iff that call gave -1.
+     * K2E/K64 mark which branch built the name (rcx=arg1, rdx=arg2 there);
+     * LFAIL fires at the open-fail junction where [rsp+0x60] is still the
+     * formatted name buffer. */
+    { 0x1480b1f3e, "K2E"   },  /* arg2 branch head: mov $0x2e,%al */
+    { 0x1480b1f9e, "K64"   },  /* plain branch head: mov $0x64,%al */
+    { 0x1480b2016, "LFAIL" },  /* open-fail je after cmp rax,-1 */
 };
 #define REGI_NS (sizeof(regi_sites) / sizeof(regi_sites[0]))
 static u8 regi_orig[REGI_NS];
@@ -3618,6 +3630,22 @@ static int regi_trap(ucontext_t *uc)
                             LOGF("regi: REGB ent[%d][%s]=%llx", k,
                                  k < 16 ? "A" : "B",
                                  (unsigned long long)ent[k]);
+                } else if (regi_sites[i].a == 0x1480b1f3e ||
+                           regi_sites[i].a == 0x1480b1f9e) {
+                    char s[0x61];
+                    s[0] = 0;
+                    regi_wstr(rcx, s, sizeof(s));
+                    LOGF("regi: %s arg1='%s'", regi_sites[i].nm, s);
+                    s[0] = 0;
+                    regi_wstr(rdx, s, sizeof(s));
+                    LOGF("regi: %s arg2='%s'", regi_sites[i].nm, s);
+                } else if (regi_sites[i].a == 0x1480b2016) {
+                    char s[0x61];
+                    u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                    s[0] = 0;
+                    regi_wstr(rsp + 0x60, s, sizeof(s));
+                    LOGF("regi: LFAIL open name '%s' (rax=%llx)",
+                         s, (unsigned long long)rax);
                 }
             }
         }
@@ -3652,6 +3680,9 @@ static void regi_arm(void)
             { 0x147ebf558, { 0xe8, 0xa3, 0x08, 0x00, 0x00 }, 5 },
             { 0x1480b04f4, { 0x33, 0xc0 }, 2 },
             { 0x147ebdd2f, { 0x49, 0x03, 0xde }, 3 },
+            { 0x1480b1f3e, { 0xb0, 0x2e }, 2 },
+            { 0x1480b1f9e, { 0xb0, 0x64 }, 2 },
+            { 0x1480b2016, { 0x74, 0x0a }, 2 },
         };
         u8 cur[7];
         for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
