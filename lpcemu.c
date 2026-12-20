@@ -2717,6 +2717,69 @@ static void remap2_reseed(u8 *pg)
         rt2[g_reseed[i].val] = g_reseed[i].ssn;
 }
 
+/* ---- stub reseed (runs 361-363) ------------------------------------ *
+ * The DRM's gate-page builder trashes OUR dispatch plumbing during its
+ * boot build: the dthunk dispatch stub (pg+0xa80), the console
+ * trampoline (pg+0xf00) with its flag/orig words, and (observed in the
+ * 356-360 landscape) the logging rings and diag arrays.  TDT_SLOT
+ * (0x7ffe1000) routes wine-stub dispatches through 0xf00 -> TDT_CODE,
+ * so once 0xf00/0xa80 hold builder bytes every such dispatch executes
+ * garbage: rip=pg+0xf06 SIGSEGVs, STUBHEAL fabricates a return, the
+ * caller retries — a heal spin at ~100 fixes/s with fwd frozen at 237
+ * (deterministic: 361, 362, 363 all froze at the same count; 361 and
+ * 363 then died on the terminate guard).
+ * Snapshot each stub region the first beat its build signature reads
+ * correct, re-apply every beat, and keep the slot pointer aimed at the
+ * cons trampoline. */
+static u8 g_stub_snap[3][0x90];
+static int g_stub_have[3];
+static u32 g_stub_restored, g_stub_zeroed;
+static void stub_reseed(u8 *pg)
+{
+    static const struct { u32 off; u32 len; u8 sig[5]; } regs[3] = {
+        { 0xa00, 0x50, { 0x65, 0x4C, 0x8B, 0x1C, 0x25 } }, /* gate stub */
+        { 0xa80, 0x50, { 0x65, 0x4C, 0x8B, 0x1C, 0x25 } }, /* dthunk stub */
+        { 0xf00, 0x90, { 0x9C, 0x50, 0x51, 0x52, 0x56 } }, /* cons+flag+orig */
+    };
+    for (int i = 0; i < 3; i++) {
+        u8 *p = pg + regs[i].off;
+        if (!g_stub_have[i]) {
+            if (memcmp(p, regs[i].sig, 5) == 0) {
+                memcpy(g_stub_snap[i], p, regs[i].len);
+                g_stub_have[i] = 1;
+            }
+            continue;
+        }
+        if (memcmp(p, g_stub_snap[i], regs[i].len) != 0) {
+            memcpy(p, g_stub_snap[i], regs[i].len);
+            if (g_stub_restored < 8 || (g_stub_restored & 255) == 0)
+                LOGF("stub-reseed: region %d @%x restored (#%u)",
+                     i, regs[i].off, g_stub_restored + 1);
+            g_stub_restored++;
+        }
+    }
+    /* the KUSD slot must keep pointing at the cons trampoline */
+    {
+        u64 want = (u64)(uintptr_t)pg + TDT_CONS, cur = 0;
+        mem_peek(TDT_SLOT, &cur, 8);
+        if (cur != want) {
+            slot_write(TDT_SLOT, want);
+            LOGF("stub-reseed: slot %lx -> %lx", cur, want);
+        }
+    }
+    /* one-time: the builder also trashed the logging rings and diag
+     * arrays (dlseq/DLRING/diag read as builder bytes post-build, so the
+     * harness's dcf showed 2.3e9) — zero them once the stub snapshots
+     * are all in so the counters mean something again */
+    if (!g_stub_zeroed && g_stub_have[0] && g_stub_have[1] &&
+        g_stub_have[2]) {
+        memset(pg + 0xbf8, 0, 0x68);          /* DLSEQ + DLRING */
+        memset(pg + 0x1000, 0, 0x4000);       /* DIAGCNT + DIAGFAIL */
+        g_stub_zeroed = 1;
+        LOGF("stub-reseed: rings+diag zeroed (builder trash cleared)");
+    }
+}
+
 /* ---- builder gate_ptr store NOPs (run 133 addresses) --------------- *
  * The init's gate-page builder ends with two stores into gate_ptr:
  *   GP1 0x1480ae466  48 89 05 73 8b dc 02   mov [0x14ae76fe0],rax  (7B)
@@ -8156,6 +8219,10 @@ static void *gate_preinstall_thread(void *arg)
          * val 85 keeps mapping to wine ssn 0x55 (see remap2_reseed). */
         if (engine_page && g_reseed_n)
             remap2_reseed((u8 *)(uintptr_t)engine_page);
+        /* RUN 361-363: the builder trashes our dispatch stubs; restore
+         * them every beat (see stub_reseed) */
+        if (engine_page)
+            stub_reseed((u8 *)(uintptr_t)engine_page);
         if (engine_page && !g_gp_nop_done) {
             if (builder_gp_nop() == 0)
                 g_gp_nop_done = 1;
