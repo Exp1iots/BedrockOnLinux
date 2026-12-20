@@ -1587,6 +1587,28 @@ static int engine_slot_write(u64 val)
                               * ret, arg5, rdx, r9, r10, r8, ssn (glog) */
 #define TDT_G2LOG    0x370   /* u64[7]: pre-remap dispatch snapshot (glog2):
                               * rsp, r10, rdx, r9, r8, raw tree val, r15 */
+/* Run 295 SSNFIX: the DRM's SSN cookie tree (root [0x14b319ad8]) starts
+ * with ONE seed node (the builder 0x1480adeec inserts exactly one
+ * special export, key 0x00d2a3bf63f6b086 -> val 0x6f); the rest is
+ * supposed to be populated by the registration reading the
+ * Splitmap-Shipping.dat -- but the dat open's own thunk needs a tree
+ * lookup that MISSES (key 0xb8afdc9c5b9995c3 absent), eax=-1 reaches
+ * the wine dispatcher as SSN 0xffffffff -> c000001c for every DRM
+ * syscall.  Fully circular on wine.  Fix: patch the lookup's miss path
+ * 0x1480b177f (7-byte movb $1,[0x14b319acd]; the HIT path at 0x1480b177a
+ * jumps straight to the epilogue 0x1480b178b, so hits never see this)
+ * with `ff 24 25 <abs32>` -> jmp [pg+TDT_SSNSLOT]; the slot points at
+ * a 67-byte stub at pg+TDT_SSNSTUB that scans a {u64 key; u32 ssn}
+ * table at pg+TDT_SSNTBL (free window 0x800-0x1000; the thunk
+ * installer's memset starts 0x1000).  Hit -> eax = wine SSN, miss flag
+ * = 0; miss -> eax = -1, flag = 1 (unchanged semantics).  Exit:
+ * movabs r11,<epilogue>; push; ret (the image is 3.6GB above the
+ * engine page: no rel32).  Clobbers r11/rdx/flags only; rbx (the key),
+ * r10 and the stack are preserved. */
+#define TDT_SSNSTUB  0x800   /* stub code (85B, entered via patched miss) */
+#define TDT_SSNSLOT  0x8f8   /* u64: stub address (the patch's jmp target) */
+#define TDT_SSNTBL   0x900   /* 16 x {u64 key; u32 ssn; u32 pad}, 0x900-0xa00 */
+#define SSN_TBLN     16
 /* Run 154: with the tails patched, the game survived AllocConsole (->1)
  * but died silently 11.4s later — a SENT SIGSEGV (no dmesg, no wine
  * unhandled-exception printout, DENYCNT untouched, no NOTERM log), right
@@ -3486,6 +3508,24 @@ static const struct { u64 a; const char *nm; } regi_sites[] = {
      * [rsp+0x28] etc.) are still live.  Run 293 proved the open of the
      * plain correct Z: dat path fails here with rax=-1. */
     { 0x1480af6ff, "AFSTAT" },
+    /* run 295: the SSN cookie-tree lookup (0x1480b1724) + the builder
+     * (0x1480adeec) + the d99a0 stage-2 chain.  TLK fires at the walk
+     * head (rbx = the key, [rsp+0x28] = the calling thunk), TLR at the
+     * epilogue (rax = the SSN or -1, rbx = the key) — both re-armed so
+     * every distinct key/caller pair gets sampled.  BLP1/BHS/BCC watch
+     * the builder's export loop (rsi = export index, rdx = the raw
+     * ANSI export name, rax = the hash, rbp-0x70 = the decoded
+     * std::string, BCC = the per-iteration tail call 0x1443ccc50 with
+     * rsi = iterations reached).  STG2 = the stage-2 entry of the
+     * createfile thunk chain (rax = the carried lookup result), GATEJ
+     * = the stage-2 gate jmp (r10 = the checked qword). */
+    { 0x1480b1745, "TLK"   },
+    { 0x1480b178b, "TLR"   },
+    { 0x1480ae100, "BLP1"  },
+    { 0x1480ae171, "BHS"   },
+    { 0x1480ae347, "BCC"   },
+    { 0x1480d9a05, "STG2"  },
+    { 0x1480d9a4d, "GATEJ" },
 };
 #define REGI_NS (sizeof(regi_sites) / sizeof(regi_sites[0]))
 static u8 regi_orig[REGI_NS];
@@ -3587,6 +3627,7 @@ static int regi_trap(ucontext_t *uc)
             u64 rdi = (u64)uc->uc_mcontext.gregs[REG_RDI];
             u64 rbp = (u64)uc->uc_mcontext.gregs[REG_RBP];
             u64 r8 = (u64)uc->uc_mcontext.gregs[REG_R8];
+            u64 r10_ = (u64)uc->uc_mcontext.gregs[REG_R10];
             LOGF("regi: HIT %s #%d rax=%llx rbx=%llx rcx=%llx rdx=%llx "
                  "rsi=%llx rdi=%llx rbp=%llx r8=%llx",
                  regi_sites[i].nm, regi_hits[i] + 1,
@@ -3667,15 +3708,59 @@ static int regi_trap(ucontext_t *uc)
                     regt_peek(rbp - 0x21, io, sizeof(io));
                     LOGF("regi: AFSTAT status=%llx iosb=%llx/%llx "
                          "share=%x attr=%x disp=%x unistr len=%llu '%s'",
-                         (unsigned long long)rbx,
+                         (unsigned long long)rax,
                          (unsigned long long)io[0],
                          (unsigned long long)io[1],
                          sa[0], sa[1], sa[2],
                          (unsigned long long)f[0], s);
+                } else if (regi_sites[i].a == 0x1480b1745 ||
+                           regi_sites[i].a == 0x1480b178b) {
+                    u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                    u64 caller = 0;
+                    regt_peek(rsp + 0x28, &caller, 8);
+                    LOGF("regi: %s key=%llx rax=%llx caller=%llx",
+                         regi_sites[i].nm, (unsigned long long)rbx,
+                         (unsigned long long)rax,
+                         (unsigned long long)caller);
+                } else if (regi_sites[i].a == 0x1480ae100) {
+                    char nb[25];
+                    nb[0] = 0;
+                    if (regt_peek(rdx, nb, 24)) {
+                        nb[24] = 0;
+                        for (int k = 0; k < 24; k++)
+                            if (nb[k] && (nb[k] < 0x20 || nb[k] >= 0x7f))
+                                nb[k] = '?';
+                    }
+                    LOGF("regi: BLP1 idx=%llu name='%.24s' r12=%llx",
+                         (unsigned long long)rsi, nb,
+                         (unsigned long long)r8);
+                } else if (regi_sites[i].a == 0x1480ae171) {
+                    LOGF("regi: BHS hash=%llx", (unsigned long long)rax);
+                    regi_strobj(rbp - 0x70, "BHS-decoded");
+                } else if (regi_sites[i].a == 0x1480ae347) {
+                    LOGF("regi: BCC iters=%llx", (unsigned long long)rsi);
+                } else if (regi_sites[i].a == 0x1480d9a05) {
+                    LOGF("regi: STG2 carried_rax=%llx",
+                         (unsigned long long)rax);
+                } else if (regi_sites[i].a == 0x1480d9a4d) {
+                    u64 g = 0;
+                    regt_peek(0x14ae76f45, &g, 8);
+                    LOGF("regi: GATEJ r10=%llx gate=%llx",
+                         (unsigned long long)r10_,
+                         (unsigned long long)g);
                 }
             }
         }
         regi_hits[i]++;
+        /* TLK/TLR re-arm: the lookup runs once per service; a single
+         * sample would show only the first (seed) key.  Re-arm in
+         * place (the CC write races at worst one sample) up to 8. */
+        if (regi_hits[i] < 8 &&
+            (regi_sites[i].a == 0x1480b1745 ||
+             regi_sites[i].a == 0x1480b178b)) {
+            regi_write(site, 0xcc);
+            regi_armed[i] = 1;
+        }
         return 1;                /* consumed: skip the other trap paths */
     }
     return 0;
@@ -3710,6 +3795,13 @@ static void regi_arm(void)
             { 0x1480b1f9e, { 0xb0, 0x64 }, 2 },
             { 0x1480b2016, { 0x74, 0x0a }, 2 },
             { 0x1480af6ff, { 0x8b, 0xd8 }, 2 },
+            { 0x1480b1745, { 0x48, 0x8b, 0x08 }, 3 },
+            { 0x1480b178b, { 0x48, 0x83, 0xc4, 0x20 }, 4 },
+            { 0x1480ae100, { 0x8b, 0x14, 0xb7 }, 3 },
+            { 0x1480ae171, { 0x48, 0x8b, 0x44, 0x24, 0x78 }, 5 },
+            { 0x1480ae347, { 0xe8, 0x04, 0xe9, 0x31, 0xfc }, 5 },
+            { 0x1480d9a05, { 0xe8, 0x01, 0x00, 0x00, 0x00 }, 5 },
+            { 0x1480d9a4d, { 0xff, 0x25, 0xf2, 0xd5, 0xd9, 0x02 }, 6 },
         };
         u8 cur[7];
         for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
@@ -3819,6 +3911,112 @@ static void regt_hex(u64 addr, size_t len, const char *tag)
     for (size_t i = 0; i < len; i++)
         dprintf(fd, "%02x", buf[i]);
     dprintf(fd, "\n");
+}
+
+/* ---- SSNFIX: seed the DRM's SSN-cookie tree miss path (run 295) ----
+ * The lookup's miss path at 0x1480b177f becomes `jmp [pg+TDT_SSNSLOT]`;
+ * the stub consults the key table below.  Thunk movabs keys extracted
+ * live (run 294): the imm64 sits at thunk+0x1b.  Wine SSNs measured
+ * from the PE ntdll stubs; all three equal the Win10 1903+ SSNs, so
+ * the values are right for both worlds. */
+static const struct { u64 key; u32 ssn; const char *nm; } ssn_seed[] = {
+    { 0xb8afdc9c5b9995c3ULL, 85, "NtCreateFile" },
+    { 0x8d9ef0a888b359aaULL, 63, "NtReadVirtualMemory" },
+    { 0x780b02e0e62d3bffULL, 25, "NtQueryInformationProcess" },
+};
+
+static void ssnfix_arm(void)
+{
+    static int env_ok = -1;
+    if (env_ok < 0)
+        env_ok = getenv("D2_NOSSNFIX") == NULL;
+    if (!env_ok || !g_game_image || !g_engine_page)
+        return;
+    u8 *pg = (u8 *)(uintptr_t)g_engine_page;
+
+    /* patch site + expected bytes: b177f = movb $1,[rip+rel32] */
+    const u64 psite = 0x1480b177f;
+    static const u8 psig[7] = { 0xC6, 0x05, 0x47, 0x83, 0x26, 0x03, 0x01 };
+    static const u8 mneg[5] = { 0xB8, 0xFF, 0xFF, 0xFF, 0xFF };
+
+    if (!*(volatile u64 *)(pg + TDT_SSNSLOT)) {
+        /* derive the miss-flag address from the sig's rel32 (robust to
+         * any base shift: psite+7 is the rip-after of the movb) and
+         * verify the sig + the following mov $-1 (exit = psite+12) */
+        u8 cur[7], nx[5];
+        if (!mem_peek(psite, cur, 7) || memcmp(cur, psig, 7) ||
+            !mem_peek(psite + 7, nx, 5) || memcmp(nx, mneg, 5))
+            return;
+        u32 rel = (u32)psig[2] | ((u32)psig[3] << 8) |
+                  ((u32)psig[4] << 16) | ((u32)psig[5] << 24);
+        u64 flag = psite + 7 + rel;
+        u64 exitp = psite + 12;
+        u64 tbl = (u64)(uintptr_t)pg + TDT_SSNTBL;
+        u8 *c = pg + TDT_SSNSTUB;
+        int n = 0;
+        /* NOTE: the flag address (~5.5GB) exceeds disp32 — the flag
+         * must be loaded into a register (movabs rdx) and written
+         * indirectly; r10 is left alone (the stage chain uses it). */
+        c[n++] = 0x49; c[n++] = 0xBB;              /* movabs r11, tbl */
+        for (int i = 0; i < 8; i++) c[n++] = (u8)(tbl >> (8 * i));
+        c[n++] = 0x31; c[n++] = 0xD2;              /* xor edx,edx */
+        c[n++] = 0x49; c[n++] = 0x39;              /* .loop: cmp %rbx,(%r11,%rdx,1) */
+        c[n++] = 0x1C; c[n++] = 0x13;
+        c[n++] = 0x75; c[n++] = 0x07;              /* jne .next */
+        c[n++] = 0x41; c[n++] = 0x8B;              /* mov 8(%r11,%rdx),%eax */
+        c[n++] = 0x44; c[n++] = 0x13; c[n++] = 0x08;
+        c[n++] = 0x48; c[n++] = 0xBA;              /* movabs rdx, flag */
+        for (int i = 0; i < 8; i++) c[n++] = (u8)(flag >> (8 * i));
+        c[n++] = 0xC6; c[n++] = 0x02; c[n++] = 0x00;  /* movb $0,(%rdx) */
+        c[n++] = 0xEB; c[n++] = 0x22;              /* jmp .done (72) */
+        c[n++] = 0x48; c[n++] = 0x83; c[n++] = 0xC2;  /* .next: add $16,%rdx */
+        c[n++] = 0x10;
+        c[n++] = 0x81; c[n++] = 0xFA;              /* cmp $256,%edx */
+        c[n++] = 0x00; c[n++] = 0x01; c[n++] = 0x00; c[n++] = 0x00;
+        c[n++] = 0x0F; c[n++] = 0x82;              /* jb .loop */
+        c[n++] = 0xD6; c[n++] = 0xFF; c[n++] = 0xFF; c[n++] = 0xFF;
+        c[n++] = 0x48; c[n++] = 0xBA;              /* .miss: movabs rdx, flag */
+        for (int i = 0; i < 8; i++) c[n++] = (u8)(flag >> (8 * i));
+        c[n++] = 0xC6; c[n++] = 0x02; c[n++] = 0x01;  /* movb $1,(%rdx) */
+        c[n++] = 0xB8; c[n++] = 0xFF; c[n++] = 0xFF;  /* mov $-1,%eax */
+        c[n++] = 0xFF; c[n++] = 0xFF;
+        c[n++] = 0x49; c[n++] = 0xBB;              /* .done: movabs r11, exit */
+        for (int i = 0; i < 8; i++) c[n++] = (u8)(exitp >> (8 * i));
+        c[n++] = 0x41; c[n++] = 0x53;              /* push %r11 */
+        c[n++] = 0xC3;                             /* ret */
+        memset(pg + TDT_SSNTBL, 0, SSN_TBLN * 16);
+        for (size_t i = 0; i < sizeof(ssn_seed) / sizeof(ssn_seed[0]);
+             i++) {
+            *(u64 *)(pg + TDT_SSNTBL + 16 * i) = ssn_seed[i].key;
+            *(u32 *)(pg + TDT_SSNTBL + 16 * i + 8) = ssn_seed[i].ssn;
+        }
+        *(volatile u64 *)(pg + TDT_SSNSLOT) =
+            (u64)(uintptr_t)pg + TDT_SSNSTUB;
+        LOGF("ssnfix: stub %llx len=%d tbl=%llx slot=%llx flag=%llx "
+             "exit=%llx seeds=%zu",
+             (unsigned long long)(uintptr_t)pg + TDT_SSNSTUB, n,
+             (unsigned long long)tbl,
+             (unsigned long long)(uintptr_t)pg + TDT_SSNSLOT,
+             (unsigned long long)flag, (unsigned long long)exitp,
+             sizeof(ssn_seed) / sizeof(ssn_seed[0]));
+    }
+
+    /* idempotent patch (re-arms if a page remap restores the original
+     * bytes); skip silently while the text is mid-remap */
+    u8 cur[7], nx[5];
+    if (!mem_peek(psite, cur, 7) || memcmp(cur, psig, 7) ||
+        !mem_peek(psite + 7, nx, 5) || memcmp(nx, mneg, 5))
+        return;
+    u64 tgt = *(volatile u64 *)(pg + TDT_SSNSLOT);
+    u8 ins[7] = { 0xFF, 0x24, 0x25, (u8)tgt, (u8)(tgt >> 8),
+                  (u8)(tgt >> 16), (u8)(tgt >> 24) };
+    if (mem_poke(psite, ins, 7) != 0)
+        return;
+    u8 vb[7] = { 0 };
+    if (mem_peek(psite, vb, 7) && !memcmp(vb, ins, 7))
+        LOGF("ssnfix: miss path patched @%llx -> jmp [%llx]",
+             (unsigned long long)psite,
+             (unsigned long long)(uintptr_t)pg + TDT_SSNSLOT);
 }
 
 /* probe lines at known rips while stepping; 1 = logged */
@@ -6157,6 +6355,9 @@ static void *gate_preinstall_thread(void *arg)
         /* regi: transient int3 probes on the init chain (D2_REGINT3=1;
          * armed once the init's arena is live) */
         regi_arm();
+        /* ssnfix: seed the DRM SSN-tree miss path (run 295; kill-switch
+         * D2_NOSSNFIX) */
+        ssnfix_arm();
         /* regtc: exec-strip the init registration pages once the DRM
          * text carries the expected final bytes (5ms beat, arms once;
          * requires D2_REGTRACE + D2_REGSTRIP — see run 254 wedge) */
