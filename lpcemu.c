@@ -4704,6 +4704,73 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
             }
         }
     }
+    /* run 300 SYNTHFAIL: the DRM's derailed re-entries re-issue its
+     * syscalls with scrambled args (the derail's anti-tamper re-decode,
+     * e.g. NtQueryInformationThread with Buffer=NULL in run 300 and
+     * Buffer=the walked base 0x152f530000 in run 299).  Windows ntdll
+     * guards its syscall buffers with SEH, so the kernel-shaped call
+     * just returns STATUS_ACCESS_VIOLATION and the derail proceeds;
+     * wine's unix impls deref raw and fault.  FWD finds no VEH owner
+     * (the game's VEH = the trap manager, registered only later), the
+     * reject net resumes in place 57K times, then parks (runs 299 and
+     * 300 STUCKPARK, both at unix ntdll NtQueryInformationThread).
+     * Emulate the SEH: for a data fault with rip inside wine's unix
+     * ntdll, scan the stack for the dispatcher's impl-call return (the
+     * first qword in [TDT_ORIG, TDT_ORIG+0x400)), then complete the
+     * syscall as failed: rax = c0000005, rip = that return, rsp past
+     * it.  The DRM's derail sees a failed syscall, which is what it
+     * expects.  Falls through when the scan finds nothing (keep the
+     * FWD/reject nets as the backstop). */
+    if ((u64)rip != (u64)addr && page && rip < page) {
+        static volatile u64 g_unix_ntdll;
+        u64 nb = g_unix_ntdll;
+        if (!nb) {
+            FILE *f = fopen("/proc/self/maps", "r");
+            if (f) {
+                char line[512];
+                while (fgets(line, sizeof(line), f)) {
+                    if (strstr(line, "/x86_64-unix/ntdll.so") &&
+                        strstr(line, "r-xp")) {
+                        u64 a = 0, b = 0;
+                        sscanf(line, "%lx-%lx", &a, &b);
+                        g_unix_ntdll = nb = a;
+                        break;
+                    }
+                }
+                fclose(f);
+            }
+        }
+        if (nb && rip >= nb && rip < nb + 0x200000) {
+            u64 disp = *(volatile u64 *)(page + TDT_ORIG);
+            u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+            u64 *sp = (u64 *)rsp;
+            int found = 0;
+            for (int k = 0; k < 0x80; k++) {
+                u64 v = sp[k];
+                if (v >= disp && v < disp + 0x400) {
+                    uc->uc_mcontext.gregs[REG_RIP] = v;
+                    uc->uc_mcontext.gregs[REG_RSP] = rsp + (k + 1) * 8;
+                    uc->uc_mcontext.gregs[REG_RAX] = 0xC0000005ULL;
+                    {
+                        u64 n = __sync_fetch_and_add(&g_segv_fixcnt, 1);
+                        if (n < 20 || (n & 1023) == 0)
+                            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                    "[%d] gate-segv: fix #%llu SYNTHFAIL "
+                                    "rip=%llx addr=%llx -> rax=c0000005 "
+                                    "ret=%llx (ntdll syscall impl)\n",
+                                    (int)getpid(), (unsigned long long)n,
+                                    (unsigned long long)rip,
+                                    (unsigned long long)addr,
+                                    (unsigned long long)v);
+                    }
+                    found = 1;
+                    break;
+                }
+            }
+            if (found)
+                return;
+        }
+    }
     /* run 299 FARHEAL: the allocator's heap-creation (RtlCreateHeap via
      * the game's lazy-init call site 0x1480ad075) now really executes
      * (the dispatch-contract fix gives wine's PE stubs a correct r11)
