@@ -1179,7 +1179,10 @@ static NTSTATUS wrap_NtCreateFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *
             attr->ObjectName->Length >= 10 && attr->ObjectName->Length <= 0x800) {
             const u16 *b = (const u16 *)attr->ObjectName->Buffer;
             int nb = attr->ObjectName->Length / 2;
-            if (nb > 64) nb = 64;
+            /* run 346: the dat path is ~119 wchars and "Split" sits at
+             * ~93 — the old 64-wchar cap never matched. Scan the whole
+             * name (cap 512 wchars). */
+            if (nb > 512) nb = 512;
             for (int i = 0; i + 4 < nb; i++) {
                 if (b[i] == 'S' && b[i+1] == 'p' && b[i+2] == 'l' &&
                     b[i+3] == 'i' && b[i+4] == 't') { is_split = 1; break; }
@@ -1576,6 +1579,21 @@ static int engine_slot_write(u64 val)
 #define TDT_FWDCNT   0x730   /* dispatches forwarded unchanged (SSN>=0x800) */
 #define TDT_DENYCNT  0x738   /* sweep self-destruct denies (0x2c/0x2d c0000005) */
 #define TDT_BADSSNCNT 0x740  /* gate calls with garbage eax (>=0x10000) refused */
+#define TDT_FWDSTUB  0x748   /* qword POINTER to the dthunk stub at pg+0xa80.
+                              * Run 356: the dthunk's OK/FWD exits are
+                              * `jmp [rip+disp]` — INDIRECT through memory —
+                              * but run 299 computed the disp as if the
+                              * instruction were a direct jmp, so the CPU
+                              * read the STUB'S OWN FIRST CODE BYTES
+                              * (65 4c 8b 1c 25.. = qword 0x251c8b4c65) as
+                              * the jump target: non-canonical -> SIGSEGV
+                              * si_addr=0 at rip=TDT_CODE+0xc9 -> STUBHEAL
+                              * fabricated c000001c for EVERY dispatch that
+                              * survived the remap (live proof run 355:
+                              * fwd=41 == 41 STUBHEAL fixes at rip=700005c9
+                              * addr=0; OKCNT stuck at 0 since run 299).
+                              * This slot holds the real stub address and
+                              * the disps now read it. */
 #define TDT_BRET      0x760  /* last BADSSN caller return address (run 124: identify the 43 garbage-eax callers) */
 #define TDT_BRCX      0x768  /* last BADSSN rcx */
 #define TDT_BRDX      0x770  /* last BADSSN rdx */
@@ -2067,15 +2085,25 @@ static int install_dispatcher_thunk(u8 *pg)
         memcpy(t + 0xc5, &r, 4);
         r = (u32)((u64)pg + TDT_ORIG - ((u64)pg + TDT_CODE + 0xcf));
         memcpy(t + 0xcb, &r, 4);
-        /* run 299: OK/FWD jmps -> the dispatch stub at pg+0xa80 (built by
-         * install_engine): arg2 = r11 = rdx (wine's KUSD+0x1000 trampoline
-         * used to set r11; our slot replacement dropped that) + the
-         * TEB+0x370 tables repair.  No ret contract fix needed here: the
-         * wine stub's `call *KUSD+0x1000` leaves [rsp] = stub+31, so the
-         * dispatcher's ret-0xb lands on the stub's own final `ret`. */
-        r = (u32)((u64)pg + 0xa80 - ((u64)pg + TDT_CODE + 0xc1));
+        /* run 299/356: OK/FWD jmps -> the dispatch stub at pg+0xa80 (built
+         * by install_engine).  `jmp [rip+disp]` is INDIRECT: it reads the
+         * QWORD at the effective address and jumps there.  Run 299 pointed
+         * the disps straight at 0xa80 — the stub's code bytes — so every
+         * OK/FWD dispatch jumped through its own first instruction bytes
+         * (non-canonical 0x251c8b4c65) and died in STUBHEAL with a
+         * fabricated c000001c.  Fixed: both disps now read TDT_FWDSTUB
+         * (pg+0x748), which holds the stub's ADDRESS.  arg2 = r11 = rdx
+         * (wine's KUSD+0x1000 trampoline used to set r11; our slot
+         * replacement dropped that) + the TEB+0x370 tables repair.  No ret
+         * contract fix needed here: the wine stub's `call *KUSD+0x1000`
+         * leaves [rsp] = stub+31, so the dispatcher's ret-0xb lands on the
+         * stub's own final `ret`. */
+        *(volatile u64 *)(pg + TDT_FWDSTUB) = (u64)(uintptr_t)pg + 0xa80;
+        r = (u32)((u64)(uintptr_t)pg + TDT_FWDSTUB -
+                  ((u64)(uintptr_t)pg + TDT_CODE + 0xc1));
         memcpy(t + 0xbd, &r, 4);
-        r = (u32)((u64)pg + 0xa80 - ((u64)pg + TDT_CODE + 0xcf));
+        r = (u32)((u64)(uintptr_t)pg + TDT_FWDSTUB -
+                  ((u64)(uintptr_t)pg + TDT_CODE + 0xcf));
         memcpy(t + 0xcb, &r, 4);
         r = (u32)((u64)pg + TDT_FAILCNT - ((u64)pg + TDT_CODE + 0xd7));
         memcpy(t + 0xd3, &r, 4);
@@ -2478,6 +2506,9 @@ static const u64 NOP8 = 0x9090909090909090ULL;
  * mapped, with the PE ntdll not yet visible and .text reading as zeros).
  * Failure logs are throttled (1st + 64th). */
 static int g_remap_failures;
+/* RUN 359: env seeds captured by build_remap_table, re-applied per beat */
+static struct { u16 val; u16 ssn; } g_reseed[32];
+static int g_reseed_n;
 static int build_remap_table(u8 *pg)
 {
     u16 *rt = (u16 *)(pg + TDT_REMAP);
@@ -2652,6 +2683,11 @@ static int build_remap_table(u8 *pg)
                     if (strcmp(nstab[j].name, eq + 1) == 0) {
                         rt2[v] = nstab[j].ssn;
                         envn++;
+                        if (g_reseed_n < 32) {
+                            g_reseed[g_reseed_n].val = (u16)v;
+                            g_reseed[g_reseed_n].ssn = nstab[j].ssn;
+                            g_reseed_n++;
+                        }
                         LOGF("remap2: env seed val=%u -> %s (ssn %#x)",
                              v, eq + 1, nstab[j].ssn);
                         break;
@@ -2664,6 +2700,21 @@ static int build_remap_table(u8 *pg)
              sizeof(seed)/sizeof(seed[0]), envn ? " +env" : "", rt2[25]);
     }
     return 0;
+}
+
+/* RUN 359: the DRM's gate-page builder (now alive — see install_engine)
+ * rebuilds TDT_REMAP2 with ITS OWN table content: remap2[0x55] read live
+ * at the dat-open glog was 0xaf55 (not our seeded 0x55), so the dispatch
+ * carried rax=0xaf55 into the wine dispatcher whose limit (0x102) rejects
+ * it with a clean c000001c.  The env {val -> wine SSN} pairs captured
+ * here are re-applied to the table from every beat (remap2_reseed) so
+ * the seeds survive the builder's rewrites. */
+static int g_reseed_n;
+static void remap2_reseed(u8 *pg)
+{
+    u16 *rt2 = (u16 *)(pg + TDT_REMAP2);
+    for (int i = 0; i < g_reseed_n; i++)
+        rt2[g_reseed[i].val] = g_reseed[i].ssn;
 }
 
 /* ---- builder gate_ptr store NOPs (run 133 addresses) --------------- *
@@ -2731,19 +2782,36 @@ static int builder_gp_nop(void)
  * remaps eax and dispatches through wine's [0x7ffe1000].  Entering at
  * page+0x16 skips the gate-page header (xchg/jmp/magic) that only
  * matters for direct gate_ptr entry. */
+/* forward decls for the eager arena anchor inside install_engine
+ * (real definitions live below, near the SEGV heal) */
+static volatile u64 g_arena_lo, g_arena_hi;
+static void arena_mirror(void);
+
 static u64 install_engine(void)
 {
     static const u64 hints[] = { 0x20000000, 0x10000000, 0x30000000,
                                  0x40000000, 0x60000000, 0x70000000 };
+    /* RUN 356/358: map 32MB, not 0x10000.  With the dthunk FWD-jmp fixed
+     * the init reached the DRM's gate-page BUILDER for the first time
+     * (runs 299-355 never got here): it BUILDS ITS OWN gate page at the
+     * kuser-slot target ([0x7ffe0100] -> us — by design the DRM owns that
+     * slot's page; the val-24 alloc seed did not divert it, run 358) and
+     * fills a per-export table (BLP1/BHS/BCC loop over ntdll's 1463
+     * exports) that overruns any small mapping: faults at engine-end
+     * (ucrtbase memcpy rip, addr=page-end: 0x12000 in 356, 0x102000 in
+     * 357/358) then refaults forever at ~700k faults/s.  ARENAHEAL sizes
+     * the DRM's region at 16MB — map 32MB for margin (still sub-4GB for
+     * the abs32 stubs).  The builder's structures may legally overwrite
+     * our squat regions — this page is the DRM's by design. */
     u8 *pg = NULL;
     for (size_t hi = 0; hi < sizeof(hints) / sizeof(hints[0]); hi++) {
-        void *q = mmap((void *)(uintptr_t)hints[hi], 0x10000,
+        void *q = mmap((void *)(uintptr_t)hints[hi], 0x2000000,
                        PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (q == MAP_FAILED)
             continue;
         if ((u64)q >> 32) {
-            munmap(q, 0x10000);
+            munmap(q, 0x2000000);
             continue;
         }
         pg = q;
@@ -2759,7 +2827,7 @@ static u64 install_engine(void)
      * engine page (no MAP_FIXED: whatever comes back works, the stub
      * reaches it via movabs abs64). */
     {
-        void *t = mmap((void *)((u64)(uintptr_t)pg + 0x10000), 0x2000,
+        void *t = mmap((void *)((u64)(uintptr_t)pg + 0x2000000), 0x2000,
                        PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         g_ssn_tbl = (t == MAP_FAILED) ? 0 : (u64)(uintptr_t)t;
@@ -2873,11 +2941,25 @@ static u64 install_engine(void)
      * Only r11 + flags are clobbered (both dead at dispatcher entry).
      * The STUCKPARK handler dumps the slots — run 288's val-85 NtCreateFile
      * SEGV (wine unix rip 7f097dc073b5 addr 2c0) had no entry snapshot and
-     * the arg state could only be guessed at. */
+     * the arg state could only be guessed at.
+     * RUN 350: the stub grew to 86 bytes with the run-296 abs32 stores
+     * (0x240..0x2c5) and OVERLAPS the GLOG slots at 0x2b0: the runtime
+     * rdx store (GLOG+0x10 = 0x2c0) lands exactly on the exit jmp — the
+     * dispatch then executes the live rdx value as code (dat-open:
+     * 80 10 00 80 = adc [rax],dl ... -> SEGV -> DRM VEH fabricates
+     * c000001c, fn[0x55] never reached, AFSTAT c000001c with iosb
+     * untouched — sessions 49-52's deny/derail storms, all of it).
+     * Move the stub CODE to the free 0x400..0x47f window; the slots
+     * stay at 0x2b0 (all readers unaffected). */
     {
         u32 a;
-        u8 *L = pg + 0x240;
+        u8 *L = pg + 0x400;
         int o = 0;
+        /* run 352: dyni-free entry counter (HCNT = pg+0x6f0) — proves
+         * the guard's .dispatch actually arrives here. */
+        L[o++]=0xF0; L[o++]=0xFF; L[o++]=0x04; L[o++]=0x25;
+        a = (u32)((u64)(uintptr_t)pg + 0x6f0);
+        memcpy(L + o, &a, 4); o += 4;        /* lock inc dword [pg+0x6f0] */
         /* NOTE (run 296): 4c/44 89 1c 25 <disp32> is SIB base=101 =
          * ABSOLUTE disp32 addressing, NOT rip-relative — the old math
          * subtracted the rip-after and every store landed near the null
@@ -2914,13 +2996,26 @@ static u64 install_engine(void)
         L[o++]=0x44; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11d */
         memcpy(L + o, &a, 4); o += 4;
         /* run 299: jmp now targets the DISPATCH-STUB below (pg+0xa00), not
-         * ORIG directly — the dispatcher's return/arg2/tables contract. */
-        a = (u32)((u64)(uintptr_t)pg + 0xa00 - (u64)(0x240 + o + 6));
-        L[o++]=0xFF; L[o++]=0x25;
+         * ORIG directly — the dispatcher's return/arg2/tables contract.
+         * run 348: the old FF 25 emitted an INDIRECT jmp whose operand
+         * address landed ON pg+0xa00 — it jumped THROUGH the dispatch-
+         * stub's first code bytes as a pointer (0x000003d4251c8b4c65,
+         * non-canonical #GP) and every gate dispatch died in the
+         * gate-segv VEH, which is exactly where the dat-open's clean
+         * c000001c (INVALID_SYSTEM_SERVICE) came from: the DRM's VEH
+         * fabricates it for a gate fault, iosb untouched, fn[0x55] never
+         * reached (dyni ring: seq=0, P0 totals=0, PG totals=12 all
+         * pre-dat-open).  E9 rel32 jumps TO pg+0xa00.
+         * run 350: the FF 25 find was real but secondary — the PRIMARY
+         * killer is the stub/slot overlap above (gexit dump showed the
+         * live rdx 80100080 parked on the exit jmp).  Both fixed: stub
+         * now at 0x400. */
+        a = (u32)((u64)(uintptr_t)pg + 0xa00 - (u64)(0x400 + o + 5));
+        L[o++]=0xE9;
         memcpy(L + o, &a, 4); o += 4;
-        /* guard .dispatch (pg+0x4b1) -> glog: same 6-byte slot, E9 rel32 */
+        /* guard .dispatch (pg+0x4b1) -> glog(0x400): E9 rel32 */
         pg[0x480 + 0x31] = 0xE9;
-        a = (u32)((u64)0x240 - (u64)(0x480 + 0x36));           /* rip-after = pg+0x4b6 */
+        a = (u32)((u64)0x400 - (u64)(0x480 + 0x36));           /* rip-after = pg+0x4b6 */
         memcpy(pg + 0x480 + 0x32, &a, 4);
     }
     /* Gate/DTHUNK DISPATCH-STUB (run 299): wine's __wine_syscall_dispatcher
@@ -2952,13 +3047,20 @@ static u64 install_engine(void)
         u32 a3;
         u8 *D = pg + 0xa00;                    /* gate stub (free 0xa00..0xbf7) */
         int q = 0;
+        /* run 352: dyni-free entry counter.  The dyni PG cc at this byte
+         * was verified present+armed at PRETK yet never trapped for the
+         * dat-open (pghits=0, seq=0) — count arrivals directly.  GCNT =
+         * pg+0x6e8. */
+        D[q++]=0xF0; D[q++]=0xFF; D[q++]=0x04; D[q++]=0x25;
+        a3 = (u32)((u64)(uintptr_t)pg + 0x6e8);
+        memcpy(D + q, &a3, 4); q += 4;        /* lock inc dword [pg+0x6e8] */
         D[q++]=0x65; D[q++]=0x4C; D[q++]=0x8B; D[q++]=0x1C; D[q++]=0x25;
         { u32 d = 0x370; memcpy(D + q, &d, 4); } q += 4;      /* mov %gs:0x370,%r11 */
         D[q++]=0x48; D[q++]=0x8B; D[q++]=0x0C; D[q++]=0x25;
         a3 = (u32)((u64)(uintptr_t)pg + TDT_TAILEXP);
         memcpy(D + q, &a3, 4); q += 4;                        /* mov TAILEXP,%rcx */
         D[q++]=0x4C; D[q++]=0x39; D[q++]=0xD9;                /* cmp %r11,%rcx */
-        D[q++]=0x74; D[q++]=0x11;                             /* je .healed (+17) */
+        D[q++]=0x74; D[q++]=0x19;                             /* je .healed (+25) */
         D[q++]=0x65; D[q++]=0x48; D[q++]=0x89; D[q++]=0x0C; D[q++]=0x25;
         { u32 d = 0x370; memcpy(D + q, &d, 4); } q += 4;      /* mov %rcx,%gs:0x370 */
         D[q++]=0xF0; D[q++]=0xFF; D[q++]=0x04; D[q++]=0x25;
@@ -3091,6 +3193,33 @@ static u64 install_engine(void)
         return 0;
     }
     g_engine_page = (u64)pg;
+    /* session 52 EAGER ARENA ANCHOR: the heal stub's ARENA-FAKE only
+     * engages when [pg+TDT_ARENA_LO] != 0, and that cell was previously
+     * anchored only by a HEAPHEAL fault INSIDE the believed arena window
+     * — a chicken-and-egg: the window is only discovered by faulting
+     * into it, which requires a prior successful reservation.  Run 341/
+     * 342: with the window unanchored, the first arena alloc (ssn 0x18,
+     * RegionSize 0x1001000) fell through to wine's unix impl, faulted
+     * (rax=0) and the FWD-to-VEH storm STUCKPARKed the boot thread —
+     * no dat-open, ever.  Reserve the 16MB+64K window up front so the
+     * fake answers the very first alloc (matches the fault-anchored
+     * good-run behavior; the fault-driven HEAPHEAL path stays as the
+     * fallback for window extensions). */
+    if (!g_arena_lo) {
+        void *ar = mmap((void *)(uintptr_t)0x30000000ULL, 0x1020000ULL,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (ar != MAP_FAILED) {
+            g_arena_lo = (u64)(uintptr_t)ar;
+            g_arena_hi = g_arena_lo + 0x1020000ULL;
+            arena_mirror();
+            LOGF("arena: EAGER anchor %llx-%llx",
+                 (unsigned long long)g_arena_lo,
+                 (unsigned long long)g_arena_hi);
+        } else {
+            LOGF("arena: EAGER anchor mmap failed errno=%d", errno);
+        }
+    }
     u64 back = 0;
     mem_peek(ENGINE_SLOT, &back, 8);
     LOGF("engine: %lx installed at [0x7ffe0100] (readback %lx, magic %02x%02x)",
@@ -3826,6 +3955,125 @@ static void regi_wstr(u64 addr, char *out, size_t outn)
     out[o] = 0;
 }
 
+/* ---- AFSTAT arena dump (session 52) ----
+ * The stage-2 head 0x1480d99a0 tail-jmp (at 0x1480d9a60, e9 rel32) lands
+ * in a per-run copy of the wrapper body in the DRM's big reservation
+ * (0x190cdcdad in 328/329); that copy's `call 0x190d072a0` is a REBASED
+ * COPY of the stage-2 head (rel32 preserved, delta 0x2A2A3) — a recursive
+ * copy-chain obfuscation.  Sweeping /proc/pid/mem from outside races the
+ * materialization window (333-339 found nothing); instead dump from the
+ * AFSTAT handler itself, right after the dispatch returned — the chain's
+ * pages have executed and are committed by then.  All reads go through
+ * regt_peek (sigsetjmp-guarded, longjmps on fault): no SIGSEGV risk from
+ * a signal-handler context.  Walk the chain level by level: each wrapper
+ * copy holds an e8 rel32 call to a stage-2 copy; each stage-2 copy holds
+ * an e9 rel32 jmp to the next wrapper copy.  Dump every visited window. */
+#define ARENA_STG2_JMP 0x1480d9a60ULL
+#define ARENA_MAXLVL   10
+
+static void arena_dump_win(int fd, u64 lo, u64 hi)
+{
+    u64 a;
+    for (a = lo & ~0xfffULL; a < hi; a += 0x1000) {
+        u8 pg[0x1000];
+        u32 n = 0x1000;
+        if (!regt_peek(a, pg, sizeof(pg)))
+            continue;
+        /* trim trailing zero page tails to keep the file small but
+         * still write the header so the address range is known */
+        while (n > 0 && pg[n - 1] == 0)
+            n -= 0x40;
+        if (write(fd, &a, 8) != 8 ||
+            write(fd, &n, 4) != 4 ||
+            write(fd, pg, n) != (ssize_t)n)
+            return;
+    }
+}
+
+static void dump_arena_afstat(void)
+{
+    static int done;
+    int fd;
+    u8 b[8];
+    u64 lvl[ARENA_MAXLVL];
+    u64 seen[64];
+    int nlvl = 0, nseen = 0;
+    u64 tail;
+    u32 rel;
+
+    if (done)
+        return;
+    done = 1;
+    if (!regt_peek(ARENA_STG2_JMP, b, 5) || b[0] != 0xe9) {
+        LOGF("arena: stage-2 jmp bytes not e9 at %llx",
+             (unsigned long long)ARENA_STG2_JMP);
+        return;
+    }
+    memcpy(&rel, b + 1, 4);
+    tail = ARENA_STG2_JMP + 5 + (s64)(s32)rel;
+    LOGF("arena: stage-2 tail target %llx", (unsigned long long)tail);
+
+    fd = open("/tmp/d2_arena_afstat.bin", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        LOGF("arena: open dump failed errno=%d", errno);
+        return;
+    }
+    /* level 0: the stage-2 tail's jmp target = first wrapper copy */
+    seen[nseen++] = tail;
+    lvl[nlvl++] = tail;
+    /* also capture the blob stage-2 body and the gate cell + its value */
+    arena_dump_win(fd, 0x1480d9800ULL, 0x1480da800ULL);
+    {
+        u64 gp = 0, gpv = 0;
+        regt_peek(0x14ae76fe0ULL, &gp, 8);
+        if (gp)
+            regt_peek(gp, &gpv, 8);
+        LOGF("arena: gate_ptr=%llx [gate_ptr]=%llx",
+             (unsigned long long)gp, (unsigned long long)gpv);
+        arena_dump_win(fd, 0x14ae76000ULL, 0x14ae78000ULL);
+    }
+    while (nlvl > 0 && nlvl < ARENA_MAXLVL && nseen < 64) {
+        u64 t = lvl[--nlvl];
+        u8 win[0x9000];
+        u64 wlo = (t & ~0xfffULL) - 0x8000;
+        int i;
+        arena_dump_win(fd, wlo, (t & ~0xfffULL) + 0x1000);
+        if (!regt_peek(wlo, win, sizeof(win)))
+            continue;
+        /* scan for e8 (call) and e9 (jmp) rel32 transfers into the copy
+         * space: wrapper copies hold `call <stage2 copy>`, stage-2 copies
+         * hold `jmp <next wrapper copy>` */
+        for (i = 0x8000; i < (int)sizeof(win) - 5; i++) {
+            if (win[i] != 0xe8 && win[i] != 0xe9)
+                continue;
+            {
+                s32 r;
+                u64 tgt;
+                int seen_it = 0, k;
+                memcpy(&r, win + i + 1, 4);
+                tgt = wlo + i + 5 + (s64)r;
+                if (tgt < 0x150000000ULL || tgt > 0x300000000ULL ||
+                    tgt == t)
+                    continue;
+                for (k = 0; k < nseen; k++)
+                    if (seen[k] == tgt) {
+                        seen_it = 1;
+                        break;
+                    }
+                if (seen_it || nlvl >= ARENA_MAXLVL || nseen >= 64)
+                    continue;
+                seen[nseen++] = tgt;
+                lvl[nlvl++] = tgt;
+                LOGF("arena: lvl tail=%llx %c->%llx",
+                     (unsigned long long)t, win[i] == 0xe8 ? 'c' : 'j',
+                     (unsigned long long)tgt);
+            }
+        }
+    }
+    close(fd);
+    LOGF("arena: dump complete");
+}
+
 static void regi_write(u64 addr, u8 b)
 {
     /* /proc/self/mem first: FOLL_FORCE write needs no mprotect churn
@@ -3949,6 +4197,7 @@ struct dyni_rec {
     u64 rax;
     u64 ret;
     u64 rsp;
+    u64 rcx;                      /* run 330: dispatcher entry gs:[0x378] */
 };
 struct dyni_snap {
     u64 tdt_orig, tailexp, tailcnt, okcnt, failcnt, fwdcnt, badssn,
@@ -3970,10 +4219,14 @@ static struct dyni_shared *g_dyni_sh;
 #define DYNI_RING_RINGOFF (256)
 static volatile u32 g_dyni_ring_seq;
 
+static void tebtab_setup(void);
+static void tebtab_sample(u64 rax, u64 rcx);
+
 static void dyni_ring_setup(void)
 {
     if (g_dyni_sh)
         return;
+    tebtab_setup();
     int fd = open(DYNI_RINGFILE, O_RDWR | O_CREAT, 0644);
     if (fd < 0)
         return;
@@ -3997,6 +4250,75 @@ static void dyni_ring_setup(void)
 
 #define DYNI_MAXHITS 12          /* logging probes */
 #define DYNI_MAXHITS_SILENT 200000
+
+/* run 330: TEB syscall-table sampler.  The dispatcher's limit check reads
+ * [TEB+0x370]+bucket descriptors; wine's thread init points that at the
+ * ntdll.so global (+0x9c280) and the deny storm says the limit is 0 (or
+ * the pointer was hijacked).  The P0 handler runs ON the dispatching
+ * thread, so arch_prctl(ARCH_GET_GS) + plain derefs give the live table
+ * state.  First TEBTAB_N entries only, file-backed (destructor bypass). */
+#define TEBTAB_N 32
+#define TEBTABFILE "/tmp/d2_tebtab.bin"
+struct tebtab_rec {
+    u64 rax;                      /* raw ssn */
+    u64 rcx;                      /* gs:[0x378] ctx ptr */
+    u64 gs;                       /* TEB base */
+    u64 tbl;                      /* [TEB+0x370] */
+    u64 svc;                      /* [tbl] ServiceTable */
+    u64 limit;                    /* [tbl+0x10] */
+    u64 argt;                     /* [tbl+0x18] */
+    u64 hook;                     /* [TEB+0x380] */
+};
+static struct tebtab_rec *g_tebtab;
+static volatile u32 g_tebtab_cnt;
+
+static void tebtab_setup(void)
+{
+    int fd;
+    void *m;
+    if (g_tebtab)
+        return;
+    fd = open(TEBTABFILE, O_RDWR | O_CREAT, 0644);
+    if (fd < 0)
+        return;
+    if (ftruncate(fd, 4096) != 0) {
+        close(fd);
+        return;
+    }
+    m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED)
+        return;
+    memset(m, 0, 4096);
+    g_tebtab = (struct tebtab_rec *)m;
+}
+
+static void tebtab_sample(u64 rax, u64 rcx)
+{
+    u32 s;
+    struct tebtab_rec *r;
+    u64 gs = 0, tbl = 0;
+    if (!g_tebtab || g_tebtab_cnt >= TEBTAB_N)
+        return;
+    s = __sync_fetch_and_add(&g_tebtab_cnt, 1);
+    if (s >= TEBTAB_N)
+        return;
+    syscall(158 /*arch_prctl*/, 0x1004 /*ARCH_GET_GS*/, &gs);
+    r = &g_tebtab[s];
+    r->rax = rax;
+    r->rcx = rcx;
+    r->gs = gs;
+    if (gs > 0x10000 && gs < 0x800000000000ULL) {
+        tbl = *(volatile u64 *)(gs + 0x370);
+        r->tbl = tbl;
+        r->hook = *(volatile u64 *)(gs + 0x380);
+        if (tbl > 0x10000 && tbl < 0x800000000000ULL) {
+            r->svc = *(volatile u64 *)(tbl);
+            r->limit = *(volatile u64 *)(tbl + 0x10);
+            r->argt = *(volatile u64 *)(tbl + 0x18);
+        }
+    }
+}
 
 static void dyni_arm_one(dyni_t *p, const char *nm, u64 a, u8 silent)
 {
@@ -4044,8 +4366,14 @@ static void dyni_arm(void)
     if (!pg)
         return;
     /* engine-page probes: our own RWX page, safe to hold through the
-     * whole boot — armed from the 5ms beat and from PRETK */
+     * whole boot — armed from the 5ms beat and from PRETK.
+     * run 352: PG-gatestub cc DISARMED — the cc sat verified on 0xa00
+     * yet never trapped for the dat-open (pghits=0, seq=0); the GCNT
+     * counter now proves arrivals.  Re-arm only after the counter
+     * answers. */
+#ifdef KEEP_PG_DYNI
     dyni_arm_one(&dyni_pg, "PG-gatestub", pg + 0xa00, 1);
+#endif
     dyni_arm_one(&dyni_p2, "P2-v3refuse", pg + 0x48, 0);
     orig = *(volatile u64 *)(pg + TDT_ORIG);
     if (!orig)
@@ -4116,6 +4444,9 @@ static int dyni_trap(ucontext_t *uc)
     {
         u64 rax = (u64)uc->uc_mcontext.gregs[REG_RAX];
         int want = !p->silent || ((rax & 0xfff) == 0x55);
+        if (p == &dyni_p0)
+            tebtab_sample(rax,
+                          (u64)uc->uc_mcontext.gregs[REG_RCX]);
         /* P1 is an OBSERVER, not a trap owner: the cc there is the
          * DRM's own planted int3 and its VEH owns the reject path.
          * Consuming it (restore/rewind/resume-at-cc) would livelock
@@ -4135,6 +4466,7 @@ static int dyni_trap(ucontext_t *uc)
                 r->rax = rax;
                 r->ret = ra;
                 r->rsp = rsp;
+                r->rcx = (u64)uc->uc_mcontext.gregs[REG_RCX];
                 __sync_synchronize();
                 p->hits++;
             }
@@ -4169,6 +4501,7 @@ static int dyni_trap(ucontext_t *uc)
         r->rax = (u64)uc->uc_mcontext.gregs[REG_RAX];
         r->ret = ra;
         r->rsp = rsp;
+        r->rcx = (u64)uc->uc_mcontext.gregs[REG_RCX];
         __sync_synchronize();
     } else {
         u64 st[4];
@@ -4337,6 +4670,58 @@ static int regi_trap(ucontext_t *uc)
                      * the retry loop's attempts are traced (run 315:
                      * [TDT_ORIG] can still be 0 at PRETK) */
                     dyni_arm_disp();
+                    /* session 52: race-free arena dump (dispatch just
+                     * returned — the copy chain has executed) */
+                    if (getenv("D2_ARENADUMP"))
+                        dump_arena_afstat();
+                    /* session 52: TEB-table snapshot at the moment the
+                     * dispatch returned c000001c.  The dispatch-stub
+                     * (pg+0xa00) repairs [TEB+0x370]=TAILEXP before
+                     * jmp [TDT_ORIG]; wine's dispatcher then reads
+                     * rbx=tbl+((ssn>>8)&0x30)*2, limit=[rbx+0x10],
+                     * fn=[[rbx]+(ssn&0xfff)*8] and rejects c000001c
+                     * when limit<=ssn (reject site = TDT_ORIG+0x368).
+                     * Snapshot the live gs:0x370 + the exact cells the
+                     * dispatcher reads for ssn 0x55 (dat-open). */
+                    {
+                        u64 pg2 = g_engine_page;
+                        u64 torig = 0;
+                        u64 tbl = 0, t0 = 0, lim = 0, fn = 0;
+                        u64 texp = 0, texp0 = 0, texpl = 0, texpfn = 0;
+                        u32 tailcnt = 0;
+                        if (pg2) {
+                            regt_peek(pg2 + TDT_ORIG, &torig, 8);
+                            regt_peek(pg2 + TDT_TAILCNT, &tailcnt, 4);
+                            regt_peek(pg2 + TDT_TAILEXP, &texp, 8);
+                            __asm__ volatile ("mov %%gs:0x370,%0"
+                                              : "=r" (tbl));
+                            if (tbl) {
+                                regt_peek(tbl, &t0, 8);
+                                regt_peek(tbl + 0x10, &lim, 8);
+                                if (t0)
+                                    regt_peek(t0 + 0x55 * 8, &fn, 8);
+                            }
+                            if (texp) {
+                                regt_peek(texp, &texp0, 8);
+                                regt_peek(texp + 0x10, &texpl, 8);
+                                if (texp0)
+                                    regt_peek(texp0 + 0x55 * 8, &texpfn, 8);
+                            }
+                            LOGF("tebsnap: gs370=%llx tailcnt=%u "
+                                 "tailexp=%llx torig=%llx | live [tbl]=%llx "
+                                 "lim10=%llx fn55=%llx | exp [tbl]=%llx "
+                                 "lim10=%llx fn55=%llx",
+                                 (unsigned long long)tbl, tailcnt,
+                                 (unsigned long long)texp,
+                                 (unsigned long long)torig,
+                                 (unsigned long long)t0,
+                                 (unsigned long long)lim,
+                                 (unsigned long long)fn,
+                                 (unsigned long long)texp0,
+                                 (unsigned long long)texpl,
+                                 (unsigned long long)texpfn);
+                        }
+                    }
                     /* run 314: the dispatch snapshot still holds THIS
                      * dat-open's frame at post-thunk time (nothing
                      * else dispatches in between) — G2LOG[5] is the
@@ -4387,6 +4772,196 @@ static int regi_trap(ucontext_t *uc)
                          (unsigned long long)io[1],
                          sa[0], sa[1], sa[2],
                          (unsigned long long)f[0], s);
+                    /* Session 52 run 346: the wrap_NtCreateFile fn[0x55]
+                     * stub keeps side-channels for exactly this dispatch
+                     * (am==0x80100080 -> g_dat slot 0, results after the
+                     * orig call).  Log them here from the post-call
+                     * signal context — same process, plain .bss reads. */
+                    LOGF("regi: AFSTAT datall=%llu dat2seq=%llu "
+                         "dat0={%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,"
+                         "%llx,%llx,%llx,%llx} res={%llx,%llx,%llx}",
+                         (unsigned long long)g_dat_all,
+                         (unsigned long long)g_dat2_seq,
+                         (unsigned long long)g_dat[0],
+                         (unsigned long long)g_dat[1],
+                         (unsigned long long)g_dat[2],
+                         (unsigned long long)g_dat[3],
+                         (unsigned long long)g_dat[4],
+                         (unsigned long long)g_dat[5],
+                         (unsigned long long)g_dat[6],
+                         (unsigned long long)g_dat[7],
+                         (unsigned long long)g_dat[8],
+                         (unsigned long long)g_dat[9],
+                         (unsigned long long)g_dat[10],
+                         (unsigned long long)g_dat[11],
+                         (unsigned long long)g_dat_res[0],
+                         (unsigned long long)g_dat_res[1],
+                         (unsigned long long)g_dat_res[2]);
+                    {
+                        int dsi;
+                        for (dsi = 0; dsi < 8; dsi++) {
+                            const volatile u64 *S = g_dat + (u64)dsi * 12;
+                            const volatile u64 *R = g_dat_res + (u64)dsi * 3;
+                            if (!S[0] && !S[1] && !S[4]) continue;
+                            LOGF("regi: AFSTAT datslot[%d] am=%llx "
+                                 "ulen=%llx buf=%llx iosb=%llx "
+                                 "fa=%llx sh|disp=%llx opt=%llx "
+                                 "origf=%llx st=%llx iosb_st=%llx h=%llx",
+                                 dsi,
+                                 (unsigned long long)S[1],
+                                 (unsigned long long)S[5],
+                                 (unsigned long long)S[6],
+                                 (unsigned long long)S[7],
+                                 (unsigned long long)S[9],
+                                 (unsigned long long)S[10],
+                                 (unsigned long long)S[11],
+                                 (unsigned long long)R[0],
+                                 (unsigned long long)R[1],
+                                 (unsigned long long)R[2]);
+                        }
+                    }
+                    /* run 349/350: live chain-state snapshot at the failed
+                     * dat-open.  glog exit jmp bytes (pg+0x450, stub moved
+                     * to 0x400), guard .dispatch (pg+0x4b1), dispatch-stub
+                     * head (pg+0xa00), TDT_ORIG, dyni armed/hits flags and
+                     * the shared totals/seq — plain memory reads. */
+                    {
+                        u8 gexit[6], gdisp[6], dstub[9];
+                        u64 torig2 = 0, pgx = (u64)(uintptr_t)g_engine_page;
+                        if (!pgx) goto no_chain_dump;
+                        __builtin_memcpy(gexit, (const void *)
+                                         (uintptr_t)(pgx + 0x450), 6);
+                        __builtin_memcpy(gdisp, (const void *)
+                                         (uintptr_t)(pgx + 0x4b1), 6);
+                        __builtin_memcpy(dstub, (const void *)
+                                         (uintptr_t)(pgx + 0xa00), 9);
+                        torig2 = *(volatile u64 *)(pgx + TDT_ORIG);
+                        LOGF("regi: AFSTAT chain gexit=%02x%02x%02x%02x "
+                             "gdisp=%02x%02x%02x%02x dstub="
+                             "%02x%02x%02x%02x%02x%02x%02x%02x%02x "
+                             "torig=%llx",
+                             gexit[0], gexit[1], gexit[2], gexit[3],
+                             gdisp[0], gdisp[1], gdisp[2], gdisp[3],
+                             dstub[0], dstub[1], dstub[2], dstub[3],
+                             dstub[4], dstub[5], dstub[6], dstub[7],
+                             dstub[8], (unsigned long long)torig2);
+                        if (g_dyni_sh) {
+                            /* totals are indexed by p->idx (arm order:
+                             * 1=PG 2=P2 3=P0 4=P5 5=P3 6=P4h 7=P4d
+                             * 8=P1 in the standard beat order) */
+                            LOGF("regi: AFSTAT dyntot t1=%llu t2=%llu "
+                                 "t3=%llu t4=%llu t5=%llu t6=%llu "
+                                 "t7=%llu t8=%llu "
+                                 "seq=%u pgarmed=%d p0armed=%d "
+                                 "pghits=%d p0hits=%d",
+                                 (unsigned long long)g_dyni_sh->totals[1],
+                                 (unsigned long long)g_dyni_sh->totals[2],
+                                 (unsigned long long)g_dyni_sh->totals[3],
+                                 (unsigned long long)g_dyni_sh->totals[4],
+                                 (unsigned long long)g_dyni_sh->totals[5],
+                                 (unsigned long long)g_dyni_sh->totals[6],
+                                 (unsigned long long)g_dyni_sh->totals[7],
+                                 (unsigned long long)g_dyni_sh->totals[8],
+                                 g_dyni_sh->seq,
+                                 dyni_pg.armed, dyni_p0.armed,
+                                 dyni_pg.hits, dyni_p0.hits);
+                        }
+                        LOGF("regi: AFSTAT gcnt=%llu hcnt=%llu",
+                             *(volatile unsigned long *)(pgx + 0x6e8),
+                             *(volatile unsigned long *)(pgx + 0x6f0));
+                        /* run 353: full chain dump — V3 stub, old/new glog
+                         * areas, remap[0x55] in both tables, KUSD page */
+                        {
+                            const volatile u8 *P = (const volatile u8 *)pgx;
+                            char hx[3 * 16 + 1];
+                            int di, k;
+                            u32 w1 = *(const volatile u16 *)(P + 0xd000 +
+                                                             0x55 * 2);
+                            u32 w2 = *(const volatile u16 *)(P + 0xf000 +
+                                                             0x55 * 2);
+                            LOGF("regi: AFSTAT remap55=%03x remap2_55=%03x",
+                                 w1, w2);
+                            {
+                                u32 dc = *(const volatile u32 *)(P +
+                                     0x1000 + 0x55 * 4);
+                                u32 df = *(const volatile u32 *)(P +
+                                     0x3000 + 0x55 * 4);
+                                u32 lastssn = *(const volatile u32 *)(P +
+                                     TDT_LASTSSN);
+                                u32 okc = *(const volatile u32 *)(P +
+                                     TDT_OKCNT);
+                                u32 failc = *(const volatile u32 *)(P +
+                                     TDT_FAILCNT);
+                                u32 fwdc = *(const volatile u32 *)(P +
+                                     TDT_FWDCNT);
+                                u32 badc = *(const volatile u32 *)(P +
+                                     TDT_BADSSNCNT);
+                                LOGF("regi: AFSTAT dthk diag55=%u "
+                                     "fail55=%u lastssn=%x ok=%u "
+                                     "fail=%u fwd=%u badssn=%u",
+                                     dc, df, lastssn, okc, failc,
+                                     fwdc, badc);
+                            }
+                            /* run 356: dispatch-logger state.  dlseq counts
+                             * EVERY TDT_CODE entry (the logger runs before
+                             * the SHIFT/PASS split), so dlseq > boot value
+                             * proves the dat-open reached the dthunk; the
+                             * ring tail names its caller + ssn. */
+                            {
+                                u64 dls = *(const volatile u64 *)(P +
+                                     TDT_DLSEQ);
+                                LOGF("regi: AFSTAT dlseq=%llu",
+                                     (unsigned long long)dls);
+                                for (int ri = 0; ri < 8; ri++) {
+                                    const volatile u64 *rp =
+                                        (const volatile u64 *)(P +
+                                        TDT_DLRING + ri * 32);
+                                    if (!rp[0]) continue;
+                                    LOGF("regi: AFSTAT dlring[%d] "
+                                         "seq=%llu tret=%llx caller=%llx "
+                                         "ssn=%llx",
+                                         ri, (unsigned long long)rp[0],
+                                         (unsigned long long)rp[1],
+                                         (unsigned long long)rp[2],
+                                         (unsigned long long)rp[3]);
+                                }
+                                if (g_dyni_sh) {
+                                    int shn = 0, si2;
+                                    for (si2 = 0; si2 < DYNI_RINGN; si2++) {
+                                        volatile struct dyni_rec *dr =
+                                            &DYNI_RING_AT(si2);
+                                        if (dr->tag == ('S' | ('H' << 8))
+                                            && dr->seq)
+                                            shn++;
+                                    }
+                                    LOGF("regi: AFSTAT shrecs=%d "
+                                         "dyniseq=%u", shn,
+                                         g_dyni_sh->seq);
+                                }
+                            }
+                            for (di = 0; di < 4; di++) {
+                                const volatile u8 *base =
+                                    P + (di == 0 ? 0x00 :
+                                         di == 1 ? 0x230 :
+                                         di == 2 ? 0x3f0 : 0x440);
+                                for (k = 0; k < 16; k++)
+                                    sprintf(hx + 3 * k, "%02x ",
+                                            base[k < 0 ? 0 : k]);
+                                hx[3 * 16] = 0;
+                                LOGF("regi: AFSTAT pg%03x %s",
+                                     (unsigned)(base - P), hx);
+                            }
+                            {
+                                const volatile u8 *K =
+                                    (const volatile u8 *)0x7ffe1000ULL;
+                                for (k = 0; k < 16; k++)
+                                    sprintf(hx + 3 * k, "%02x ", K[k]);
+                                hx[3 * 16] = 0;
+                                LOGF("regi: AFSTAT kusb %s", hx);
+                            }
+                        }
+                    }
+                no_chain_dump: ;
                 } else if (regi_sites[i].a == 0x1480b1745 ||
                            regi_sites[i].a == 0x1480b178b) {
                     u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
@@ -4466,6 +5041,25 @@ static int regi_trap(ucontext_t *uc)
                      * 319/320 stalled), so they arm only here. */
                     dyni_arm();
                     dyni_arm_disp();
+                    /* run 351: byte-truth at the chain right before the
+                     * dat-open dispatch — cc presence at pg+0xa00 and the
+                     * dyni_pg bookkeeping, plus the guard's .dispatch. */
+                    {
+                        u64 pgx = (u64)(uintptr_t)g_engine_page;
+                        if (pgx) {
+                            u8 b0 = *(volatile u8 *)(pgx + 0xa00);
+                            u8 b1 = *(volatile u8 *)(pgx + 0x4b1);
+                            u8 b2 = *(volatile u8 *)(pgx + 0x450);
+                            LOGF("regi: PRETK chainbyte a00=%02x "
+                                 "b4b1=%02x b450=%02x pgarmed=%d "
+                                 "pghits=%d pgidx=%u "
+                                 "gcnt=%llu hcnt=%llu",
+                                 b0, b1, b2, dyni_pg.armed,
+                                 dyni_pg.hits, dyni_pg.idx,
+                                 *(volatile unsigned long *)(pgx + 0x6e8),
+                                 *(volatile unsigned long *)(pgx + 0x6f0));
+                        }
+                    }
                     oa[0] = oa[1] = oa[2] = oa[3] = 0;
                     regt_peek(rbp - 0x51, oa, sizeof(oa));
                     f[0] = f[1] = 0;
@@ -5993,6 +6587,24 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
     if (page && rip >= page && rip < page + 0x4000) {
         u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
         if (rsp > 0x10000ULL && rsp < 0x800000000000ULL) {
+            /* run 356: record EVERY heal in the shared ring (tag "SH"):
+             * rax = fault-time rax (the SSN the dispatch carried!), ret =
+             * fault rip (which engine-page site derailed), rsp, rcx.
+             * The dprintf log caps at 20 fixes, which hid any dat-open-
+             * time derail behind the boot-time FWD-jmp storm (run 355:
+             * 41x rip=700005c9 logged, fixes #20+ invisible). */
+            if (g_dyni_sh) {
+                u32 s2 = __sync_add_and_fetch(&g_dyni_sh->seq, 1);
+                volatile struct dyni_rec *r2 =
+                    &DYNI_RING_AT((s2 - 1) % DYNI_RINGN);
+                r2->tag = 'S' | ('H' << 8);
+                r2->seq = s2;
+                r2->rax = (u64)uc->uc_mcontext.gregs[REG_RAX];
+                r2->ret = rip;
+                r2->rsp = rsp;
+                r2->rcx = (u64)uc->uc_mcontext.gregs[REG_RCX];
+                __sync_synchronize();
+            }
             busy = 1;
             uc->uc_mcontext.gregs[REG_RIP] = page + 0x57;
             uc->uc_mcontext.gregs[REG_RAX] = 0xc000001cULL;
@@ -7117,8 +7729,17 @@ static void tail_heal_install(u8 *pg)
     u8 *abi = pg + TDT_TAILABI;
     /* run 299: arg2 first — the dispatcher reads arg2 from r11 (the stock
      * KUSD+0x1000 trampoline's job); the synthetic movabs below overwrites
-     * r11 with the ret trampoline, so set arg2 before the dance. */
-    abi[0] = 0x4C; abi[1] = 0x89; abi[2] = 0xDA;          /* mov %rdx,%r11 */
+     * r11 with the ret trampoline, so set arg2 before the dance.
+     * SESSION 52 ONE-BYTE FIX: the old bytes 4C 89 DA encode
+     * `mov %r11,%rdx` (opcode 89 = MOV r/m,r: dst is r/m) — they CLOBBERED
+     * arg2 (rdx) with r11's residue (the tables pointer / 0) and left
+     * arg2 garbage for every forwarded dispatch.  Wine's unix impls then
+     * wrote their OUT args through the garbage pointer (fault addr=0,
+     * rip=fn+0xf8), the FWD-to-VEH storm STUCKPARKed the boot thread and
+     * the boot never reached the dat-open (runs 341-343).  4C 8B DA
+     * (opcode 8B = MOV r,r/m) is the intended `mov %rdx,%r11`, byte-
+     * identical to the proven dispatch-stub at pg+0xa00. */
+    abi[0] = 0x4C; abi[1] = 0x8B; abi[2] = 0xDA;          /* mov %rdx,%r11 */
     abi[3] = 0x48; abi[4] = 0xF7; abi[5] = 0x14; abi[6] = 0x24;
     abi[7] = 0x4C; abi[8] = 0x87; abi[9] = 0x3C; abi[10] = 0x24;
     abi[11] = 0x49; abi[12] = 0xBB;
@@ -7530,6 +8151,11 @@ static void *gate_preinstall_thread(void *arg)
             if (build_remap_table((u8 *)(uintptr_t)engine_page) == 0)
                 g_remap_built = 1;
         }
+        /* RUN 359: the builder rebuilds TDT_REMAP2 with its own content;
+         * re-apply the captured env seeds every beat so the dat-open's
+         * val 85 keeps mapping to wine ssn 0x55 (see remap2_reseed). */
+        if (engine_page && g_reseed_n)
+            remap2_reseed((u8 *)(uintptr_t)engine_page);
         if (engine_page && !g_gp_nop_done) {
             if (builder_gp_nop() == 0)
                 g_gp_nop_done = 1;
@@ -7805,6 +8431,23 @@ static void *gate_preinstall_thread(void *arg)
         if (gp != last_gp) {
             LOGF("gate-preinstall: gate_ptr %lx -> %lx (flag=%x)", last_gp, gp, flag);
             last_gp = gp;
+        }
+        /* session 52: arm the dispatch probes the moment the DRM's cc is
+         * visible at the reject site (orig+0x368), instead of at AFSTAT —
+         * the first dat-open dispatch runs BEFORE the AFSTAT handler arms
+         * them, so its reject path was always invisible (run 344). */
+        {
+            static int early_tried;
+            if (!early_tried && engine_page && g_thunk_installed) {
+                u64 origv = 0;
+                u8 b = 0;
+                mem_peek(engine_page + TDT_ORIG, &origv, 8);
+                if (origv && mem_peek(origv + 0x368, &b, 1) == 1 && b == 0xcc) {
+                    early_tried = 1;
+                    dyni_arm_disp();
+                    LOGF("dyni: early arm (cc at reject site)");
+                }
+            }
         }
         peb_housekeeping();
         static int diag_beats;
