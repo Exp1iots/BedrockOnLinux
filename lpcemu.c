@@ -1146,8 +1146,51 @@ static NTSTATUS wrap_NtCreateFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *
     if (attr && attr->ObjectName && attr->ObjectName->Length >= 12 &&
         !g_in_console_alloc)
         console_name_fix(attr);
-    NTSTATUS st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, void *, u32, u32, u32, u32, void *, u32))
-                   hook_orig_by_ssn(0x55))(h, am, attr, iosb, alloc, fa, sh, disp, opt, ea, ealen);
+    NTSTATUS st = 0xC000001C;
+    /* Run 312: the dat-open dispatch provably reaches fn[0x55] (tables
+     * limit 0x102 > 0x55, impl = this wrap, orig saved at hook time) yet
+     * AFSTAT sees a clean c000001c with the iosb untouched.  Log the DRM
+     * dispatch's arrival here — am==0x80100080 is its exact DesiredAccess
+     * (GENERIC_READ|SYNCHRONIZE|0x80) — plus the orig pointer and the
+     * status it returns.  Without this we cannot tell a wrap-side
+     * failure (orig=0, garbled attrs) from a dispatcher-side refusal. */
+    {
+        static volatile int n_dat;
+        int dat = (am == 0x80100080);
+        u64 origf = hook_orig_by_ssn(0x55);
+        if (!origf)
+            LOGF("DATOPEN orig=0! h=%p am=%x attr=%p iosb=%p", h, am, attr, iosb);
+        if (dat && n_dat < 24) {
+            int w = ++n_dat;
+            u16 ln = 0, mln = 0;
+            const u16 *buf = 0;
+            if (attr && attr->ObjectName) {
+                ln = attr->ObjectName->Length;
+                mln = attr->ObjectName->MaximumLength;
+                buf = (const u16 *)attr->ObjectName->Buffer;
+            }
+            char nm[100];
+            size_t k = 0;
+            if (buf && ln && ln <= 0x400) {
+                for (; k < sizeof(nm) - 1 && k < (size_t)(ln / 2); k++)
+                    nm[k] = (char)((buf[k] < 0x80) ? buf[k] : '?');
+            }
+            nm[k] = 0;
+            LOGF("DATOPEN #%d h=%p am=%x attr=%p OA{L=%x ML=%x buf=%p '%s'} "
+                 "iosb=%p alloc=%p fa=%x sh=%x disp=%x opt=%x ea=%p eal=%x orig=%llx",
+                 w, h, am, attr, ln, mln, buf, nm, iosb, alloc,
+                 fa, sh, disp, opt, ea, ealen, (unsigned long long)origf);
+            st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, void *, u32, u32, u32, u32, void *, u32))
+                  origf)(h, am, attr, iosb, alloc, fa, sh, disp, opt, ea, ealen);
+            u32 ios = 0, ioin = 0;
+            if (iosb) { u32 *q = (u32 *)iosb; ios = q[0]; ioin = q[1]; }
+            LOGF("DATOPEN #%d -> %x (iosb=%08x %08x *h=%p)", w, st, ios, ioin,
+                 h ? *h : 0);
+            return st;
+        }
+    }
+    st = ((NTSTATUS (*)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, void *, void *, u32, u32, u32, u32, void *, u32))
+          hook_orig_by_ssn(0x55))(h, am, attr, iosb, alloc, fa, sh, disp, opt, ea, ealen);
     return st;
 }
 static NTSTATUS wrap_NtOpenFile(HANDLE *h, ACCESS_MASK am, OBJECT_ATTRIBUTES *attr, void *iosb, u32 sh, u32 opt)
@@ -3678,6 +3721,18 @@ static const struct { u64 a; const char *nm; } regi_sites[] = {
      * [rsp+0x28] etc.) are still live.  Run 293 proved the open of the
      * plain correct Z: dat path fails here with rax=-1. */
     { 0x1480af6ff, "AFSTAT" },
+    /* run 311: split the dat-open unistr story.  Run 310 showed the
+     * unistr (rbp-0x61) and iosb (rbp-0x21) as constant residue at
+     * AFSTAT (post-thunk) while the OA stack args were real, and
+     * LFAIL proved the DOS name reaching 0x1480af394 was the correct
+     * Z: dat path.  DPN = right after the hash-resolved
+     * RtlDosPathNameToNtPathName_U call (al = its boolean, [rbp-0x71]
+     * = the DOS name, [rbp-0x61] = the out UNICODE_STRING); PRETK =
+     * right before the NtCreateFile thunk call (OA at rbp-0x51, its
+     * ObjectName unistr, iosb pre-state).  Together they split
+     * path-conversion blame from thunk-chain blame. */
+    { 0x1480af67b, "DPN"   },  /* after RtlDosPathNameToNtPathName_U */
+    { 0x1480af6f3, "PRETK" },  /* before the NtCreateFile thunk call */
     /* run 295: the SSN cookie-tree lookup (0x1480b1724) + the builder
      * (0x1480adeec) + the d99a0 stage-2 chain.  TLK fires at the walk
      * head (rbx = the key, [rsp+0x28] = the calling thunk), TLR at the
@@ -3798,6 +3853,7 @@ static int regi_trap(ucontext_t *uc)
             u64 rdi = (u64)uc->uc_mcontext.gregs[REG_RDI];
             u64 rbp = (u64)uc->uc_mcontext.gregs[REG_RBP];
             u64 r8 = (u64)uc->uc_mcontext.gregs[REG_R8];
+            u64 r9 = (u64)uc->uc_mcontext.gregs[REG_R9];
             LOGF("regi: HIT %s #%d rax=%llx rbx=%llx rcx=%llx rdx=%llx "
                  "rsi=%llx rdi=%llx rbp=%llx r8=%llx",
                  regi_sites[i].nm, regi_hits[i] + 1,
@@ -3957,8 +4013,71 @@ static int regi_trap(ucontext_t *uc)
                 } else if (regi_sites[i].a == 0x1480ae347) {
                     LOGF("regi: BCC iters=%llx", (unsigned long long)rsi);
                 } else if (regi_sites[i].a == 0x1480d9a05) {
-                    LOGF("regi: STG2 carried_rax=%llx",
-                         (unsigned long long)rax);
+                    u64 oa[4], f[2], io[2];
+                    char u[0x61];
+                    oa[0] = oa[1] = oa[2] = oa[3] = 0;
+                    if (r8 > 0x10000)
+                        regt_peek(r8, oa, sizeof(oa));
+                    f[0] = f[1] = 0;
+                    if (oa[2] > 0x10000)
+                        regt_peek(oa[2], f, sizeof(f));
+                    u[0] = 0;
+                    if (f[1] > 0x10000 && f[1] < 0x800000000000ULL)
+                        regi_wstr(f[1], u, sizeof(u));
+                    io[0] = io[1] = 0;
+                    if (r9 > 0x10000)
+                        regt_peek(r9, io, sizeof(io));
+                    LOGF("regi: STG2 carried_rax=%llx OA len=%x attr=%x "
+                         "objname=%llx unistr {L=%x ML=%x buf=%llx} "
+                         "'%s' iosb_pre=%llx/%llx",
+                         (unsigned long long)rax,
+                         (unsigned)oa[0], (unsigned)oa[3], oa[2],
+                         (unsigned)(f[0] & 0xffffffff),
+                         (unsigned)(f[0] >> 32),
+                         (unsigned long long)f[1], u,
+                         (unsigned long long)io[0],
+                         (unsigned long long)io[1]);
+                } else if (regi_sites[i].a == 0x1480af67b) {
+                    u64 nm = 0, f[2];
+                    char s[0x61], us[0x61];
+                    regt_peek(rbp - 0x71, &nm, 8);
+                    s[0] = 0;
+                    if (nm > 0x10000)
+                        regi_wstr(nm, s, sizeof(s));
+                    f[0] = f[1] = 0;
+                    regt_peek(rbp - 0x61, f, sizeof(f));
+                    us[0] = 0;
+                    if (f[1] > 0x10000 && f[1] < 0x800000000000ULL)
+                        regi_wstr(f[1], us, sizeof(us));
+                    LOGF("regi: DPN al=%llx name='%s' unistr "
+                         "{L=%x ML=%x buf=%llx} '%s'",
+                         (unsigned long long)(rax & 0xff), s,
+                         (unsigned)(f[0] & 0xffffffff),
+                         (unsigned)(f[0] >> 32),
+                         (unsigned long long)f[1], us);
+                } else if (regi_sites[i].a == 0x1480af6f3) {
+                    u64 oa[4], f[2], io[2];
+                    char us[0x61];
+                    oa[0] = oa[1] = oa[2] = oa[3] = 0;
+                    regt_peek(rbp - 0x51, oa, sizeof(oa));
+                    f[0] = f[1] = 0;
+                    if (oa[2] > 0x10000)
+                        regt_peek(oa[2], f, sizeof(f));
+                    us[0] = 0;
+                    if (f[1] > 0x10000 && f[1] < 0x800000000000ULL)
+                        regi_wstr(f[1], us, sizeof(us));
+                    io[0] = io[1] = 0;
+                    regt_peek(rbp - 0x21, io, sizeof(io));
+                    LOGF("regi: PRETK OA len=%x root=%llx objname=%llx "
+                         "attr=%x unistr {L=%x ML=%x buf=%llx} '%s' "
+                         "iosb_pre=%llx/%llx",
+                         (unsigned)oa[0], oa[1], oa[2],
+                         (unsigned)oa[3],
+                         (unsigned)(f[0] & 0xffffffff),
+                         (unsigned)(f[0] >> 32),
+                         (unsigned long long)f[1], us,
+                         (unsigned long long)io[0],
+                         (unsigned long long)io[1]);
                 }
             }
         }
