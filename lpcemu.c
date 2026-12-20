@@ -3479,6 +3479,13 @@ static const struct { u64 a; const char *nm; } regi_sites[] = {
     { 0x1480b1f3e, "K2E"   },  /* arg2 branch head: mov $0x2e,%al */
     { 0x1480b1f9e, "K64"   },  /* plain branch head: mov $0x64,%al */
     { 0x1480b2016, "LFAIL" },  /* open-fail je after cmp rax,-1 */
+    /* run 294: af394's NtCreateFile-thunk return (mov %eax,%ebx right
+     * after call 0x1480d99a0).  ebx/eax = the RAW NTSTATUS; the UNICODE-
+     * STRING the syscall got is at rbp-0x61 (Buffer at rbp-0x59), the
+     * IOSB Status at rbp-0x21, and the stack args (ShareAccess at
+     * [rsp+0x28] etc.) are still live.  Run 293 proved the open of the
+     * plain correct Z: dat path fails here with rax=-1. */
+    { 0x1480af6ff, "AFSTAT" },
 };
 #define REGI_NS (sizeof(regi_sites) / sizeof(regi_sites[0]))
 static u8 regi_orig[REGI_NS];
@@ -3646,6 +3653,25 @@ static int regi_trap(ucontext_t *uc)
                     regi_wstr(rsp + 0x60, s, sizeof(s));
                     LOGF("regi: LFAIL open name '%s' (rax=%llx)",
                          s, (unsigned long long)rax);
+                } else if (regi_sites[i].a == 0x1480af6ff) {
+                    char s[0x61];
+                    u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                    u64 f[2], io[2];
+                    u32 sa[3];
+                    s[0] = 0;
+                    regt_peek(rbp - 0x61, f, sizeof(f));
+                    if (f[0] && f[0] < 0x400)
+                        regi_wstr(rbp - 0x59, s, sizeof(s));
+                    regt_peek(rsp + 0x28, sa, sizeof(sa));
+                    io[0] = io[1] = 0;
+                    regt_peek(rbp - 0x21, io, sizeof(io));
+                    LOGF("regi: AFSTAT status=%llx iosb=%llx/%llx "
+                         "share=%x attr=%x disp=%x unistr len=%llu '%s'",
+                         (unsigned long long)rbx,
+                         (unsigned long long)io[0],
+                         (unsigned long long)io[1],
+                         sa[0], sa[1], sa[2],
+                         (unsigned long long)f[0], s);
                 }
             }
         }
@@ -3683,6 +3709,7 @@ static void regi_arm(void)
             { 0x1480b1f3e, { 0xb0, 0x2e }, 2 },
             { 0x1480b1f9e, { 0xb0, 0x64 }, 2 },
             { 0x1480b2016, { 0x74, 0x0a }, 2 },
+            { 0x1480af6ff, { 0x8b, 0xd8 }, 2 },
         };
         u8 cur[7];
         for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
