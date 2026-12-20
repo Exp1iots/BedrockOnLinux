@@ -2738,32 +2738,39 @@ static u64 install_engine(void)
         u32 a;
         u8 *L = pg + 0x240;
         int o = 0;
+        /* NOTE (run 296): 4c/44 89 1c 25 <disp32> is SIB base=101 =
+         * ABSOLUTE disp32 addressing, NOT rip-relative — the old math
+         * subtracted the rip-after and every store landed near the null
+         * page (first store at 0x64): every gate dispatch SIGSEGV'd at
+         * the stub and the STUBHEAL path fabricated the failure.  The
+         * disp32 must be the FULL absolute address (0x7000xxxx fits
+         * u32 and sign-extends positively). */
         L[o++]=0x4C; L[o++]=0x8B; L[o++]=0x1C; L[o++]=0x24;   /* mov r11,[rsp] */
-        a = (u32)(TDT_GLOG - (0x240 + o + 8));                /* rip-after = +0x24c */
+        a = (u32)((u64)(uintptr_t)pg + TDT_GLOG);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11 */
         memcpy(L + o, &a, 4); o += 4;
         L[o++]=0x4C; L[o++]=0x8B; L[o++]=0x5C; L[o++]=0x24; L[o++]=0x28;  /* mov r11,[rsp+0x28] */
-        a = (u32)(TDT_GLOG + 8 - (0x240 + o + 8));
+        a = (u32)((u64)(uintptr_t)pg + TDT_GLOG + 8);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a, 4); o += 4;
         L[o++]=0x49; L[o++]=0x89; L[o++]=0xD3;                /* mov r11,rdx */
-        a = (u32)(TDT_GLOG + 0x10 - (0x240 + o + 8));
+        a = (u32)((u64)(uintptr_t)pg + TDT_GLOG + 0x10);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a, 4); o += 4;
         L[o++]=0x4D; L[o++]=0x89; L[o++]=0xCB;                /* mov r11,r9 */
-        a = (u32)(TDT_GLOG + 0x18 - (0x240 + o + 8));
+        a = (u32)((u64)(uintptr_t)pg + TDT_GLOG + 0x18);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a, 4); o += 4;
         L[o++]=0x4D; L[o++]=0x89; L[o++]=0xD3;                /* mov r11,r10 */
-        a = (u32)(TDT_GLOG + 0x20 - (0x240 + o + 8));
+        a = (u32)((u64)(uintptr_t)pg + TDT_GLOG + 0x20);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a, 4); o += 4;
         L[o++]=0x4D; L[o++]=0x89; L[o++]=0xC3;                /* mov r11,r8 */
-        a = (u32)(TDT_GLOG + 0x28 - (0x240 + o + 8));
+        a = (u32)((u64)(uintptr_t)pg + TDT_GLOG + 0x28);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a, 4); o += 4;
         L[o++]=0x41; L[o++]=0x89; L[o++]=0xC3;                /* mov r11d,eax */
-        a = (u32)(TDT_GLOG + 0x30 - (0x240 + o + 8));
+        a = (u32)((u64)(uintptr_t)pg + TDT_GLOG + 0x30);
         L[o++]=0x44; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11d */
         memcpy(L + o, &a, 4); o += 4;
         a = (u32)(TDT_ORIG - (0x240 + o + 6));                /* jmp *ORIG */
@@ -2787,35 +2794,42 @@ static u64 install_engine(void)
         u32 a2;
         u8 *L = pg + 0x2f0;
         int o = 0;
+        /* same abs32 fix as the glog builder (run 296) */
         L[o++]=0x4C; L[o++]=0x8B; L[o++]=0x1C; L[o++]=0x24;   /* mov r11,[rsp] */
-        a2 = (u32)(TDT_G2LOG - (0x2f0 + o + 8));
+        a2 = (u32)((u64)(uintptr_t)pg + TDT_G2LOG);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11 */
         memcpy(L + o, &a2, 4); o += 4;
         L[o++]=0x4D; L[o++]=0x89; L[o++]=0xD3;                /* mov r11,r10 */
-        a2 = (u32)(TDT_G2LOG + 8 - (0x2f0 + o + 8));
+        a2 = (u32)((u64)(uintptr_t)pg + TDT_G2LOG + 8);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a2, 4); o += 4;
         L[o++]=0x49; L[o++]=0x89; L[o++]=0xD3;                /* mov r11,rdx */
-        a2 = (u32)(TDT_G2LOG + 0x10 - (0x2f0 + o + 8));
+        a2 = (u32)((u64)(uintptr_t)pg + TDT_G2LOG + 0x10);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a2, 4); o += 4;
         L[o++]=0x4D; L[o++]=0x89; L[o++]=0xCB;                /* mov r11,r9 */
-        a2 = (u32)(TDT_G2LOG + 0x18 - (0x2f0 + o + 8));
+        a2 = (u32)((u64)(uintptr_t)pg + TDT_G2LOG + 0x18);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a2, 4); o += 4;
         L[o++]=0x4D; L[o++]=0x89; L[o++]=0xC3;                /* mov r11,r8 */
-        a2 = (u32)(TDT_G2LOG + 0x20 - (0x2f0 + o + 8));
+        a2 = (u32)((u64)(uintptr_t)pg + TDT_G2LOG + 0x20);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a2, 4); o += 4;
         L[o++]=0x41; L[o++]=0x89; L[o++]=0xC3;                /* mov r11d,eax */
-        a2 = (u32)(TDT_G2LOG + 0x28 - (0x2f0 + o + 8));
+        a2 = (u32)((u64)(uintptr_t)pg + TDT_G2LOG + 0x28);
         L[o++]=0x44; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11d */
         memcpy(L + o, &a2, 4); o += 4;
         L[o++]=0x4D; L[o++]=0x89; L[o++]=0xFB;                /* mov r11,r15 */
-        a2 = (u32)(TDT_G2LOG + 0x30 - (0x2f0 + o + 8));
+        a2 = (u32)((u64)(uintptr_t)pg + TDT_G2LOG + 0x30);
         L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
         memcpy(L + o, &a2, 4); o += 4;
-        a2 = (u32)((u64)0x16 - (u64)(0x2f0 + o + 5));          /* jmp +0x16 (cmp) */
+        /* re-execute the original +0x16 cmp (it was overwritten by the
+         * 0x16->glog2 jmp) so the jae at +0x1b reads fresh flags, then
+         * jmp +0x1b — NOT +0x16 (that is the jmp itself: an infinite
+         * loop).  E9 does not touch flags. */
+        L[o++]=0x3D; L[o++]=0x00; L[o++]=0x08; L[o++]=0x00;   /* cmp eax,0x800 */
+        L[o++]=0x00;
+        a2 = (u32)((u64)0x1b - (u64)(0x2f0 + o + 5));
         L[o++]=0xE9;
         memcpy(L + o, &a2, 4); o += 4;
         /* +0x16 cmp eax,0x800 -> glog2: 5-byte slot, E9 rel32 */
