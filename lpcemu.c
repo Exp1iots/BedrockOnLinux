@@ -6200,6 +6200,59 @@ static int regt_probe(ucontext_t *uc, u64 rip)
         dprintf(fd, "[%d] regt: P11 iter-done rdi=%llx\n",
                 (int)getpid(), (unsigned long long)gr[REG_RDI]);
         return 1;
+    /* run 432: the resource-query chain (PG2).  The scan call at e881
+     * decides everything: on failure the ID=0 query is skipped and
+     * e9eb jumps STRAIGHT to the function tail 92a — the record loop
+     * (and with it the trap registration) never runs. */
+    case 0x147ebe881:
+        dprintf(fd, "[%d] regt: P12 SCAN-CALL ctx=%llx rdx=%llx "
+                    "r8=%llx r9=%llx\n",
+                (int)getpid(), (unsigned long long)gr[REG_RCX],
+                (unsigned long long)gr[REG_RDX],
+                (unsigned long long)gr[REG_R8],
+                (unsigned long long)gr[REG_R9]);
+        return 1;
+    case 0x147ebe888: {
+        u64 t10 = 0;
+        regt_peek(gr[REG_RCX] + 0x10, &t10, 8);
+        dprintf(fd, "[%d] regt: P13 SCAN-RET al=%02x ctx+10=%llx\n",
+                (int)getpid(), (unsigned)(gr[REG_RAX] & 0xff),
+                (unsigned long long)t10);
+        return 1;
+    }
+    case 0x147ebe8df: {
+        u64 o1c0 = 0, o3a8 = 0, o3b8 = 0;
+        regt_peek(gr[REG_RBP] + 0x1c0, &o1c0, 8);
+        regt_peek(gr[REG_RBP] + 0x3a8, &o3a8, 8);
+        regt_peek(gr[REG_RBP] + 0x3b8, &o3b8, 8);
+        dprintf(fd, "[%d] regt: P14 Q2-RET al=%02x [1c0]=%llx "
+                    "[3a8]=%llx [3b8]=%llx\n",
+                (int)getpid(), (unsigned)(gr[REG_RAX] & 0xff),
+                (unsigned long long)o1c0, (unsigned long long)o3a8,
+                (unsigned long long)o3b8);
+        return 1;
+    }
+    case 0x147ebe97a: {
+        u64 o3b0 = 0, o1b8 = 0, o400 = 0;
+        regt_peek(gr[REG_RBP] + 0x3b0, &o3b0, 8);
+        regt_peek(gr[REG_RBP] + 0x1b8, &o1b8, 8);
+        regt_peek(gr[REG_RBP] + 0x400, &o400, 8);
+        dprintf(fd, "[%d] regt: P15 Q0-RET al=%02x [3b0]=%llx "
+                    "[1b8]=%llx [400]=%llx\n",
+                (int)getpid(), (unsigned)(gr[REG_RAX] & 0xff),
+                (unsigned long long)o3b0, (unsigned long long)o1b8,
+                (unsigned long long)o400);
+        return 1;
+    }
+    case 0x147ebe9f0:
+        dprintf(fd, "[%d] regt: P16 Q0-OK r15=%llx [3b0]=cmp-r13\n",
+                (int)getpid(), (unsigned long long)gr[REG_R15]);
+        return 1;
+    case 0x147ebe9eb:
+        dprintf(fd, "[%d] regt: P17 DQFAIL-JMP e9eb -> 92a "
+                    "(record loop SKIPPED)\n",
+                (int)getpid());
+        return 1;
     default:
         return 0;
     }
@@ -6310,17 +6363,33 @@ static int regt_segv(ucontext_t *uc, siginfo_t *info)
         if (rip >= regt_pages[i] && rip < regt_pages[i] + 0x1000)
             pg = i;
     if (pg >= 0) {
-        /* instruction fetch on a stripped page: restore it */
+        /* instruction fetch on a stripped page: restore it.
+         * Run 426: the lea at 0x147ebdffd (48 8d 4d 68) SPANS the
+         * pg1/pg2 boundary — its 4th byte lives on the stripped next
+         * page, so restoring only the rip's page re-faults forever
+         * (after the 32-passthrough budget the page is consumed and
+         * the loop goes SILENT — the boot wedges with no trace).  If
+         * the instruction can reach past this page's end, restore the
+         * next page as well. */
         mprotect((void *)(uintptr_t)regt_pages[pg], 0x1000,
                  PROT_READ | PROT_EXEC);
+        if (pg < 2 && rip + 16 > regt_pages[pg] + 0x1000)
+            mprotect((void *)(uintptr_t)regt_pages[pg + 1], 0x1000,
+                     PROT_READ | PROT_EXEC);
         if (g_regtc_state == 2)
             return 1;              /* segment crossing another page */
         if (g_regtc_consumed & (1 << pg))
             return 1;
         {
-            int okstart = (pg == 2) ||
-                          (rip >= 0x147ebd86cULL && rip < 0x147ebdb00ULL) ||
-                          (rip >= 0x147ebe000ULL && rip < 0x147ebe020ULL);
+            /* run 432: PG2 must TRACE too.  Its e020-ef000 range held
+             * only boundary landmarks before, so the resource-query
+             * chain (scan e881, getters e8da/e91b/e975, and the
+             * failure jmp e9eb -> tail 92a) executed as silent
+             * passthroughs — regt_probe never saw it and P8-P11
+             * stayed at zero while the whole registration was
+             * skipped. */
+            int okstart = (pg >= 1) ||
+                          (rip >= 0x147ebd86cULL && rip < 0x147ebdb00ULL);
             if (!okstart) {
                 static volatile int pt_cnt;
                 int c = ++pt_cnt;
@@ -7385,6 +7454,96 @@ fwd:
                         return;
                     }
                 }
+                /* run 427: the node-release handler is ONE-SHOT.  The
+                 * FIRST delivery at a site is handled (runs 412/424:
+                 * one VEHDEL then the flow advanced to lpad #1); the
+                 * node function is called again for the next node, the
+                 * fault repeats at the SAME rip, and the second+
+                 * delivery declines forever (run 427: 750k VEHDELs at
+                 * 1480b1bc3, same frame).  Deliver once per site; on a
+                 * repeat fault skip the op (the old C5SKIP decode). */
+                {
+                    static struct { u64 rip; u32 n; } d5tab[16];
+                    int found = -1;
+                    for (int di = 0; di < 16; di++)
+                        if (d5tab[di].rip == rip) { found = di; break; }
+                    if (found < 0)
+                        for (int di = 0; di < 16; di++)
+                            if (!d5tab[di].rip) { found = di; break; }
+                    u32 dn = (found >= 0) ? ++d5tab[found].n : 1;
+                    if (dn >= 2) {
+                        u8 ci[3] = { 0 };
+                        int ilen = 0;
+                        mem_peek(rip, ci, 3);
+                        if (ci[0] == 0x48 && (ci[1] == 0x89 ||
+                                              ci[1] == 0x8B) &&
+                            (ci[2] >> 6) == 1)
+                            ilen = 4;
+                        else if (ci[0] == 0x48 && ci[1] == 0x83 &&
+                                 (ci[2] >> 6) == 1)
+                            ilen = 5;
+                        else if (ci[0] == 0xC6 && ci[1] == 0x83)
+                            ilen = 7;
+                        if (ilen) {
+                            if (ci[0] == 0x48 && ci[1] == 0x8B) {
+                                static const int r2g[8] = {
+                                    REG_RAX, REG_RCX, REG_RDX, REG_RBX,
+                                    REG_RSP, REG_RBP, REG_RSI, REG_RDI
+                                };
+                                uc->uc_mcontext.gregs[
+                                    r2g[(ci[2] >> 3) & 7]] = 0;
+                            }
+                            uc->uc_mcontext.gregs[REG_RIP] =
+                                (greg_t)(rip + ilen);
+                            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                    "[%d] gate-segv: C5SKIP2 #%u "
+                                    "rip=%llx -> %llx (delivery #%u "
+                                    "declined; op skipped)\n",
+                                    (int)getpid(), dn, (unsigned long long)
+                                    rip, (unsigned long long)(rip + ilen),
+                                    dn - 1);
+                            return;
+                        }
+                    }
+                }
+                /* run 431: the DRM's unhandled-exception decline block
+                 * (0x147ec98f4) calls the decline callee at
+                 * 0x148071110; for some delivered exceptions that
+                 * callee itself faults (c0000005 at 0x148071865), and
+                 * delivering THAT recurses — each delivery declines
+                 * into the same callee, faults again, nests ~0x1fc0
+                 * deeper — until the stack dies (run 431: 1024+
+                 * VEHDELs, game gone ~26s).  A fault with rip inside
+                 * the decline callee is machinery breakage, never DRM
+                 * control flow: never deliver it — unwind one frame
+                 * (rip=[rsp], rsp+=8) so the decline block resumes
+                 * after its call; unreadable ra falls through to the
+                 * stuck-loop detector. */
+                if (rip >= 0x148071110ULL && rip < 0x148071b00ULL) {
+                    static volatile u32 dclskips;
+                    u32 dcn = __sync_fetch_and_add(&dclskips, 1);
+                    u64 nra = 0;
+                    u64 rsp2 = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                    int have_ra =
+                        rsp2 > 0x10000ULL && rsp2 < 0x800000000000ULL &&
+                        mem_peek(rsp2, &nra, 8);
+                    if (dcn < 20 || (dcn & 255) == 0)
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "[%d] gate-segv: DCLSKIP #%u rip=%llx "
+                                "rsp=%llx ra=%llx (decline-callee "
+                                "fault, %s)\n",
+                                (int)getpid(), dcn + 1,
+                                (unsigned long long)rip,
+                                (unsigned long long)rsp2,
+                                (unsigned long long)nra,
+                                have_ra ? "unwound" : "ra unreadable");
+                    if (have_ra) {
+                        uc->uc_mcontext.gregs[REG_RSP] =
+                            (greg_t)(rsp2 + 8);
+                        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)nra;
+                        return;
+                    }
+                }
                 if (vehd_deliver(uc, rip, 0xc0000005, 2, i0, addr))
                     return;
             }
@@ -8034,6 +8193,53 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
                                       * trace before the first delivery */
         if (!g_kued)
             vehd_resolve();
+        /* run 430: the d4 trap-pipeline handler is not reachable (the
+         * trap chain = empty sentinels — the registration body never
+         * populated the maps), so every delivery declines and the d4
+         * re-executes forever (970k GATESKIPMISS).  Deliver ONCE per
+         * site (the VEH's chance — the TF-stepping tracer is also
+         * killed by the delivery's eflags mask, so one delivery keeps
+         * it usable); on a repeat #UD skip the trap opcode (d4 ib =
+         * 2 bytes) and let the flow continue into the VMP's real
+         * instruction stream (the d4 is interleaved with live 0f85
+         * jnes, unlike the pure-payload skip sites). */
+        if (rip >= 0x140000000ULL && rip < 0x148226000ULL) {
+            static struct { u64 rip; u32 n; } d4tab[16];
+            int found = -1;
+            for (int di = 0; di < 16; di++)
+                if (d4tab[di].rip == rip) { found = di; break; }
+            if (found < 0)
+                for (int di = 0; di < 16; di++)
+                    if (!d4tab[di].rip) { found = di; break; }
+            u32 dn = (found >= 0) ? ++d4tab[found].n : 1;
+            if (dn >= 2) {
+                u8 b[2] = { 0 };
+                int len = 1;     /* 1-byte trap ops (1f/27/3f/60/...) —
+                                  * run 431: the len=2 default skipped 2
+                                  * bytes at 1-byte exe-region traps
+                                  * (60/3f @ 0x144d642xx) and derailed
+                                  * the flow into a c0000005 */
+                if (mem_peek(rip, b, 2) && b[0] == 0xd4)
+                    len = 2;     /* d4 ib (mem_peek returns 1/0, not a
+                                  * length — run 431's `== 2` never
+                                  * fired, skipping +2 over 1-byte
+                                  * traps; run 432's len=1 default then
+                                  * skipped +1 over the d4) */
+                uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip + len);
+                {
+                    static volatile u32 d4skips;
+                    u32 sn = __sync_fetch_and_add(&d4skips, 1);
+                    if (sn < 20 || (sn & 1023) == 0)
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "[%d] gate-ill: D4SKIP #%u rip=%llx -> "
+                                "%llx (delivery #%u declined)\n",
+                                (int)getpid(), sn + 1,
+                                (unsigned long long)rip,
+                                (unsigned long long)(rip + len), dn - 1);
+                }
+                return;
+            }
+        }
         if (vehd_deliver(uc, rip, 0xc000001d, 0, 0, 0))
             return;
         dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
@@ -9076,6 +9282,24 @@ static void *gate_preinstall_thread(void *arg)
         /* regt-prefill: fill the module-dir buffers before the init's
          * getter runs (the primary fix; self-gating, retries per beat) */
         regt_prefill_dir();
+        /* run 428: the Ldr walker's string-pointer cell (0x14b312448,
+         * loaded by mov rdx,[rip+0x3454433] at 0x147ebe00e) — the desc
+         * query leaves it 0 on wine and the walker's wchar scan
+         * (inc r8; cmp [rdx+r8*2],r13w; jne at 0x147ebe015) then scans
+         * from NULL forever (the run-284 unbounded 1-core spin, first
+         * reached now that the boundary-spanning fix lets the flow
+         * into the walker).  Point it at the prefilled exe path. */
+        if (g_prefill_done) {
+            static int said;
+            u64 cur = 0;
+            if (mem_peek(0x14b312448, &cur, 8) == 8 && cur == 0) {
+                u64 p = PREFILL_BUF_MAIN;
+                if (regt_poke(0x14b312448, &p, 8) && !said++) {
+                    LOGF("walker-seed: [448] <- %llx (exe path)",
+                         (unsigned long long)p);
+                }
+            }
+        }
         /* desc-seed: keep the desc cells holding {DRM blob base, 0}
          * for the PG3 registration's entry adjustment (run 283/285) */
         desc_seed_dir();
