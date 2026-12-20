@@ -4745,7 +4745,7 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
             u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
             u64 *sp = (u64 *)rsp;
             int found = 0;
-            for (int k = 0; k < 0x80; k++) {
+            for (int k = 0; k < 0x400; k++) {
                 u64 v = sp[k];
                 if (v >= disp && v < disp + 0x400) {
                     uc->uc_mcontext.gregs[REG_RIP] = v;
@@ -4790,8 +4790,8 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
      * execute fault, not the engine page, not the 47-bit garbage zone.
      * The (rip,addr) STUCKPARK net still catches a heal that fails to
      * take. */
-    if ((u64)rip != (u64)addr && (u64)addr >= 0x10000000000ULL &&
-        (u64)addr < 0x800000000000ULL &&
+    if ((u64)rip != (u64)addr && (u64)addr >= 0x1000000000ULL &&
+        (u64)addr < 0x7f0000000000ULL &&
         (page == 0 || rip < page || rip >= page + 0x10000)) {
         u64 pga = (u64)addr & ~0xfffULL;
         int mapped = 0, writable = 0;
