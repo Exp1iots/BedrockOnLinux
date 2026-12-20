@@ -2996,7 +2996,7 @@ static void vehtc_arm(u64 rip)
 static volatile int g_regtc_state;     /* 0 off, 1 guarded, 2 tracing, 3 done */
 static void regt_step(ucontext_t *uc);
 static int regt_segv(ucontext_t *uc, siginfo_t *info);
-static void regi_trap(ucontext_t *uc);
+static int regi_trap(ucontext_t *uc);
 static volatile int regi_on;
 static void regi_arm(void);
 
@@ -3010,9 +3010,9 @@ static void gate_trap_handler(int sig, siginfo_t *info, void *uctx_)
         return;
     rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
     rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
-    /* regi int3 probes: consumed hits return; foreign rips fall through */
-    if (regi_on)
-        regi_trap(uc);
+    /* regi int3 probes: consumed hits stop the trap walk here */
+    if (regi_on && regi_trap(uc))
+        return;
     if (g_regtc_state == 2) {
         regt_step(uc);           /* consumes: TF re-set or cleared inside */
         return;
@@ -3195,6 +3195,50 @@ static int regt_poke(u64 addr, const void *buf, size_t len)
 static char g_prefill_path[512];        /* ascii exe path */
 static volatile int g_prefill_done;
 
+/* ---- desc-cell seeder (run 283/285) -------------------------------- *
+ * The DRM's trap registration (PG3 0x147ebf4b7) adjusts every decrypted
+ * trap-table entry by [0x14b3128f0]: entry = table_A[i] + DESC_F0.  The
+ * A[i] values are RVAs into the DRM blob (0x8c130 + base 0x147e00000 =
+ * the d4 dispatch site 0x147e8c130 — verified live), so DESC_F0 must be
+ * the DRM image base or every adjusted entry is wrong/NULL and INSERT2
+ * either skips (== 0) or inserts keys the VEH can never match — both
+ * leave the registered-traps set empty and every d4 stub deadlocks on
+ * the VEH decline.  On Windows the desc query (encrypted-class
+ * NtQueryInformationProcess + the PEB/Ldr walker) fills the cells; on
+ * wine it fails (run 283: DQFAIL zeroed them 0/0) or the query chain
+ * wedges pre-cascade (run 284: 25/63 real = an unbounded 1-core spin).
+ * The seeder just keeps the cells holding {blob base, 0} from every
+ * beat: dc50's write is overwritten within 5ms, long before the
+ * registration reads them (seconds later).  The arena-base math
+ * (dd04) may read either value — base 0 gives the 0x1010000 arena via
+ * the march rescue, the module base gives an arena just past the blob
+ * after a two-step march; both are fine. */
+#define DRM_BLOB_BASE 0x147e00000ULL
+static void desc_seed_dir(void)
+{
+    static int mfd = -2;
+    u64 cur;
+    if (getenv("D2_NODESCSEED"))
+        return;
+    if (mfd == -2)
+        mfd = open("/proc/self/mem", O_RDWR);
+    if (mfd < 0)
+        return;
+    if (pread(mfd, &cur, 8, (off_t)0x14b3128f0) != 8 || cur == DRM_BLOB_BASE)
+        return;
+    {
+        u64 v[2] = { DRM_BLOB_BASE, 0 };
+        if (pwrite(mfd, v, sizeof(v), (off_t)0x14b3128f0) == sizeof(v)) {
+            static int said;
+            if (!said++) {
+                LOGF("desc-seed: [8f0/f8] <- %llx/0 (was %llx)",
+                     (unsigned long long)DRM_BLOB_BASE,
+                     (unsigned long long)cur);
+            }
+        }
+    }
+}
+
 static void regt_prefill_dir(void)
 {
     if (g_prefill_done || getenv("D2_NOPREFILL"))
@@ -3289,6 +3333,18 @@ static const struct { u64 a; const char *nm; } regi_sites[] = {
     { 0x147ebf4c9, "REGB"  },   /* registration block entry */
     { 0x147ebf545, "ITER"  },   /* loop iter cmp [rbx],r13 */
     { 0x147ebf558, "INS2"  },   /* INSERT2 call */
+    /* run-282 wedge fix: the desc-query wrapper 0x1480b0480 returns
+     * failure WITHOUT touching its out-struct (rdi), and its caller
+     * (0x147ebdc44) stores the uninitialized stack residue into the
+     * desc cells 0x14b3128f0/f8 unchecked.  Residue ~0x7ffffec7edd8
+     * made the arena base ~140TB; the alloc retry (dd2f, base +=
+     * 0x1001000) left canonical space after one step and marched
+     * forever (TAILN 2e9).  DQFAIL zeroes the out-struct at the shared
+     * fail junction (xor eax,eax) so the cells read 0/0 like the
+     * working runs; MARCH is the in-loop rescue if the cells were
+     * poisoned before arming. */
+    { 0x1480b04f4, "DQFAIL" },  /* wrapper fail junction: zero [rdi..+0x18) */
+    { 0x147ebdd2f, "MARCH"  },  /* alloc-retry head: rescue rbx > 4GB */
 };
 #define REGI_NS (sizeof(regi_sites) / sizeof(regi_sites[0]))
 static u8 regi_orig[REGI_NS];
@@ -3334,6 +3390,23 @@ static void regi_write(u64 addr, u8 b)
     mprotect((void *)(uintptr_t)page, 0x1000, PROT_READ | PROT_EXEC);
 }
 
+/* multi-byte data poke (game stack/globals; never text) */
+static void regi_pokew(u64 addr, const void *buf, size_t n)
+{
+    static int mfd = -2;
+    if (mfd == -2)
+        mfd = open("/proc/self/mem", O_RDWR);
+    if (mfd >= 0) {
+        ssize_t rv = pwrite(mfd, buf, n, (off_t)addr);
+        if (rv == (ssize_t)n)
+            return;
+        LOGF("regi: pokew %llx n=%zu rv=%zd errno=%d",
+             (unsigned long long)addr, n, rv, errno);
+        return;
+    }
+    memcpy((void *)(uintptr_t)addr, buf, n);
+}
+
 /* dump a std::string-like {ptr,len,cap} object + its chars (inline or
  * heap).  The OBJECT lives above rsp (safe from our handler frame);
  * long strings are heap-backed (safe); short SSO inline buffers below
@@ -3354,7 +3427,7 @@ static void regi_strobj(u64 obj, const char *tag)
          (unsigned long long)f[1], (unsigned long long)f[2], s);
 }
 
-static void regi_trap(ucontext_t *uc)
+static int regi_trap(ucontext_t *uc)
 {
     u64 rip = (u64)uc->uc_mcontext.gregs[REG_RIP];
     u64 site = rip - 1;
@@ -3380,6 +3453,27 @@ static void regi_trap(ucontext_t *uc)
                  (unsigned long long)rcx, (unsigned long long)rdx,
                  (unsigned long long)rsi, (unsigned long long)rdi,
                  (unsigned long long)rbp, (unsigned long long)r8);
+            if (site == 0x1480b04f4) {
+                /* wrapper fail: the DRM's caller will copy whatever is
+                 * in the out-struct into the desc cells — make it 0/0 */
+                static const u64 z[3];
+                regi_pokew(rdi, z, sizeof(z));
+                LOGF("regi: DQFAIL zeroed out-struct @%llx",
+                     (unsigned long long)rdi);
+            } else if (site == 0x147ebdd2f && rbx >= 0x10000000000ULL) {
+                /* alloc-retry marching on a query-derived base: reset
+                 * ONLY the base register.  The desc cells stay intact —
+                 * run 283 showed the registration's INSERT2 consumes
+                 * them later and a NULL (zeroed) first adjusted entry
+                 * skips the set insert, deadlocking every d4 stub on
+                 * the empty-opmap VEH decline.  Threshold is 1TB: the
+                 * legit module-adjacent base (0x147e02000, ~5.5GB)
+                 * must pass untouched; only the stack-residue bases
+                 * (~140TB) qualify. */
+                uc->uc_mcontext.gregs[REG_RBX] = 0x2000;
+                LOGF("regi: MARCH rescued rbx=%llx -> 0x2000",
+                     (unsigned long long)rbx);
+            }
             if (regi_hits[i] == 0) {
                 char s[0x61];
                 if (regi_sites[i].a == 0x147ebe043) {
@@ -3406,17 +3500,21 @@ static void regi_trap(ucontext_t *uc)
             }
         }
         regi_hits[i]++;
-        return;
+        return 1;                /* consumed: skip the other trap paths */
     }
+    return 0;
 }
 
 static void regi_arm(void)
 {
     static int env_ok = -1;
+    static int fix_ok = -1;
     static int done;
     if (env_ok < 0)
         env_ok = getenv("D2_REGINT3") != NULL;
-    if (!env_ok || done)
+    if (fix_ok < 0)
+        fix_ok = getenv("D2_NODQFIX") == NULL;
+    if ((!env_ok && !fix_ok) || done)
         return;
     /* Only patch text that carries the final bytes (the init decrypts
      * its pages; patching mid-decrypt corrupts).  One-shot: arm once,
@@ -3430,6 +3528,8 @@ static void regi_arm(void)
             { 0x147ebe043, { 0x84, 0xc0 }, 2 },
             { 0x147ebf545, { 0x4c, 0x39, 0x2b }, 3 },
             { 0x147ebf558, { 0xe8, 0xa3, 0x08, 0x00, 0x00 }, 5 },
+            { 0x1480b04f4, { 0x33, 0xc0 }, 2 },
+            { 0x147ebdd2f, { 0x49, 0x03, 0xde }, 3 },
         };
         u8 cur[7];
         for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
@@ -3438,19 +3538,25 @@ static void regi_arm(void)
                 return;            /* text not final yet (or moved) */
         }
     }
-    int all = 1;
+    int all = 1, any = 0;
     for (size_t i = 0; i < REGI_NS; i++) {
+        u64 sa = regi_sites[i].a;
+        /* the run-282 wedge fix sites (DQFAIL/MARCH) are default-on;
+         * the observability probes stay behind D2_REGINT3 */
+        if (!env_ok && sa != 0x1480b04f4 && sa != 0x147ebdd2f)
+            continue;
+        any = 1;
         u8 chk = 0;
-        if (!regt_peek(regi_sites[i].a, &chk, 1)) {
+        if (!regt_peek(sa, &chk, 1)) {
             all = 0;
             continue;
         }
         if (chk == 0xcc)
             continue;
         regi_orig[i] = chk;
-        regi_write(regi_sites[i].a, 0xcc);
+        regi_write(sa, 0xcc);
         chk = 0;
-        regt_peek(regi_sites[i].a, &chk, 1);
+        regt_peek(sa, &chk, 1);
         if (chk != 0xcc) {
             LOGF("regi: patch verify fail %s @%llx (%02x)",
                  regi_sites[i].nm, (unsigned long long)regi_sites[i].a,
@@ -3459,10 +3565,11 @@ static void regi_arm(void)
             continue;
         }
         regi_armed[i] = 1;
+        regi_on = 1;   /* route SIGTRAPs: armed sites must be consumed */
         LOGF("regi: armed %s @%llx orig=%02x", regi_sites[i].nm,
              (unsigned long long)regi_sites[i].a, chk);
     }
-    if (all) {
+    if (all && any) {
         done = 1;
         LOGF("regi: all sites armed one-shot");
     }
@@ -5845,6 +5952,9 @@ static void *gate_preinstall_thread(void *arg)
         /* regt-prefill: fill the module-dir buffers before the init's
          * getter runs (the primary fix; self-gating, retries per beat) */
         regt_prefill_dir();
+        /* desc-seed: keep the desc cells holding {DRM blob base, 0}
+         * for the PG3 registration's entry adjustment (run 283/285) */
+        desc_seed_dir();
         /* regi: transient int3 probes on the init chain (D2_REGINT3=1;
          * armed once the init's arena is live) */
         regi_arm();
