@@ -1585,6 +1585,8 @@ static int engine_slot_write(u64 val)
                               * rbx/rcx/rdx/rsp (free window to 0x47f) */
 #define TDT_GLOG     0x2b0   /* u64[7]: gate-entry dispatch snapshot:
                               * ret, arg5, rdx, r9, r10, r8, ssn (glog) */
+#define TDT_G2LOG    0x370   /* u64[7]: pre-remap dispatch snapshot (glog2):
+                              * rsp, r10, rdx, r9, r8, raw tree val, r15 */
 /* Run 154: with the tails patched, the game survived AllocConsole (->1)
  * but died silently 11.4s later — a SENT SIGSEGV (no dmesg, no wine
  * unhandled-exception printout, DENYCNT untouched, no NOTERM log), right
@@ -2748,6 +2750,55 @@ static u64 install_engine(void)
         pg[0x480 + 0x31] = 0xE9;
         a = (u32)((u64)0x240 - (u64)(0x480 + 0x36));           /* rip-after = pg+0x4b6 */
         memcpy(pg + 0x480 + 0x32, &a, 4);
+    }
+    /* Gate-ENTRY logger (run 291): glog above only sees post-remap
+     * dispatches (.dispatch) — runs 289-291 showed it permanently ZERO
+     * while denies climbed 1.5M: every DRM dispatch either denied (2c/2d)
+     * or hit the REMAP-miss error path (c000001c, uncounted).  glog2 sits
+     * at the stub's +0x16 (BEFORE cmp/movzx) and logs the RAW tree val
+     * the DRM passed, plus the arg regs and the park-side [rsp] and r15.
+     * Slots at G2LOG (u64[7]): rsp, r10, rdx, r9, r8, raw-eax, r15.
+     * Clobbers r11 + flags only; ends by re-executing the +0x16 cmp so
+     * the jae flags are recomputed. */
+    {
+        u32 a2;
+        u8 *L = pg + 0x2f0;
+        int o = 0;
+        L[o++]=0x4C; L[o++]=0x8B; L[o++]=0x1C; L[o++]=0x24;   /* mov r11,[rsp] */
+        a2 = (u32)(TDT_G2LOG - (0x2f0 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11 */
+        memcpy(L + o, &a2, 4); o += 4;
+        L[o++]=0x4D; L[o++]=0x89; L[o++]=0xD3;                /* mov r11,r10 */
+        a2 = (u32)(TDT_G2LOG + 8 - (0x2f0 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a2, 4); o += 4;
+        L[o++]=0x49; L[o++]=0x89; L[o++]=0xD3;                /* mov r11,rdx */
+        a2 = (u32)(TDT_G2LOG + 0x10 - (0x2f0 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a2, 4); o += 4;
+        L[o++]=0x4D; L[o++]=0x89; L[o++]=0xCB;                /* mov r11,r9 */
+        a2 = (u32)(TDT_G2LOG + 0x18 - (0x2f0 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a2, 4); o += 4;
+        L[o++]=0x4D; L[o++]=0x89; L[o++]=0xC3;                /* mov r11,r8 */
+        a2 = (u32)(TDT_G2LOG + 0x20 - (0x2f0 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a2, 4); o += 4;
+        L[o++]=0x41; L[o++]=0x89; L[o++]=0xC3;                /* mov r11d,eax */
+        a2 = (u32)(TDT_G2LOG + 0x28 - (0x2f0 + o + 8));
+        L[o++]=0x44; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;   /* mov [abs32],r11d */
+        memcpy(L + o, &a2, 4); o += 4;
+        L[o++]=0x4D; L[o++]=0x89; L[o++]=0xFB;                /* mov r11,r15 */
+        a2 = (u32)(TDT_G2LOG + 0x30 - (0x2f0 + o + 8));
+        L[o++]=0x4C; L[o++]=0x89; L[o++]=0x1C; L[o++]=0x25;
+        memcpy(L + o, &a2, 4); o += 4;
+        a2 = (u32)((u64)0x16 - (u64)(0x2f0 + o + 5));          /* jmp +0x16 (cmp) */
+        L[o++]=0xE9;
+        memcpy(L + o, &a2, 4); o += 4;
+        /* +0x16 cmp eax,0x800 -> glog2: 5-byte slot, E9 rel32 */
+        pg[0x16] = 0xE9;
+        a2 = (u32)((u64)0x2f0 - (u64)(0x16 + 5));              /* rip-after = pg+0x1b */
+        memcpy(pg + 0x17, &a2, 4);
     }
     u64 engine = (u64)pg + 0x16;
     /* KUSD is a read-only SHARED wineserver tmpfs mapping at game runtime;
@@ -4632,10 +4683,18 @@ fwd:
                      * that led into the faulting syscall */
                     static const char *gl[7] = {
                         "ret", "arg5", "rdx", "r9", "r10", "r8", "ssn" };
+                    static const char *g2[7] = {
+                        "rsp", "r10", "rdx", "r9", "r8", "rawval", "r15" };
                     for (int gi = 0; gi < 7; gi++) {
                         u64 gv = *(volatile u64 *)(pg + TDT_GLOG + 8 * gi);
                         dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
                                 "  GLOG %s=%llx\n", gl[gi],
+                                (unsigned long long)gv);
+                    }
+                    for (int gi = 0; gi < 7; gi++) {
+                        u64 gv = *(volatile u64 *)(pg + TDT_G2LOG + 8 * gi);
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "  G2LOG %s=%llx\n", g2[gi],
                                 (unsigned long long)gv);
                     }
                 }
