@@ -1755,6 +1755,7 @@ static volatile int g_remap_built;   /* true {index -> wine SSN} table in place 
 static volatile int g_gp_nop_done;   /* builder GP1/GP2 stores NOPed */
 static volatile int g_seedp_done;    /* desc-query fail branch uses rdi */
 static volatile int g_lpad_done;     /* 0xe0000a00 syscall proxy mapped */
+static volatile int g_lowmap_done;   /* low 8KB mapped RW (run 414) */
 static volatile int g_lpad_stash_seen; /* proxy result logged once */
 static volatile int g_tail_heal;     /* raw-tail heal stub installed */
 static volatile u32 g_tail_patched;  /* raw tails rewritten so far */
@@ -2092,12 +2093,13 @@ static int install_dispatcher_thunk(u8 *pg)
               s32 rr = (s32)((u64)lg - ((u64)(pg + TDT_CODE) + 5));
               memcpy(ent + 1, &rr, 4);
               memcpy(t, ent, 5);
-              /* RUN 384: install-time body snapshot (see g_body_snap) —
-               * the beat-time sig gate loses the race to the builder's
-               * first body overwrite */
-              memcpy(g_body_snap, t, sizeof(g_body_snap));
-              g_body_have = 1;
-              g_body_snap_seq++;
+              /* body snapshot deferred to post-fixup (run 412): this
+               * point sits BEFORE the rip-relative disp/abs32 fixup
+               * block, so the run-384 snapshot held disp32=0 for every
+               * rip-relative slot — each region-4 restore then wrote a
+               * poisoned body back (PASS jmp [rip+0] -> #GP si_addr=0
+               * at TDT_CODE+0x5e, STUBHEAL c000001c, the 0x1480b1bc3
+               * C5DELIVER cascade). */
               LOGF("dthunk: dispatch logger at %lx ring=%lx entry->%lx (%dB)",
                    (u64)lg, (u64)ring, (u64)lg, n); }
         }
@@ -2217,6 +2219,15 @@ static int install_dispatcher_thunk(u8 *pg)
                 LOGF("dthunk: D2_SPINOK='%s' -> %d SSNs fake-success", sk, nb);
             }
         }
+        /* RUN 412: body snapshot AFTER the disp/abs32 fixups (replaces
+         * the run-384 pre-fixup capture in the logger block — see the
+         * comment there).  Still well ahead of the builder's first
+         * body overwrite: this whole install runs at engine setup,
+         * the builder only wakes once the game's init proceeds. */
+        memcpy(g_body_snap, t, sizeof(g_body_snap));
+        g_body_have = 1;
+        g_body_snap_seq++;
+        LOGF("dthunk: body snapshot post-fixup 0x120B (disps/abs32 live)");
     }
     *(u64 *)(pg + TDT_ORIG) = orig;
     g_orig_known = orig;   /* run 366: qguard 0x6a0 fallback seed */
@@ -2825,8 +2836,8 @@ static void remap2_reseed(u8 *pg)
  * Snapshot each stub region the first beat its build signature reads
  * correct, re-apply every beat, and keep the slot pointer aimed at the
  * cons trampoline. */
-static u8 g_stub_snap[6][0x120];
-static int g_stub_have[6];
+static u8 g_stub_snap[7][0x120];
+static int g_stub_have[7];
 static u32 g_stub_restored, g_stub_zeroed;
 /* qword guards (run 365): the builder's template memcpy also rewrites
  * TDT_ORIG (0x6a0) — observed holding pg+0xf00 (its own cons stub
@@ -2844,6 +2855,9 @@ static struct { u32 off; u64 val; int have; } g_qguards[] = {
     { 0x6b8, 0, 0 },   /* caller range lo2 (-1 sentinel) */
     { 0x6c0, 0, 0 },   /* caller range hi2 (0 sentinel) */
     { 0x748, 0, 0 },   /* TDT_FWDSTUB -> pg+0xa80 */
+    { 0x8f8, 0, 0 },   /* TDT_SSNSLOT -> pg+0x800 (ssnfix stub; run 411:
+                        * the patched miss path jmps [0x8f8] — trash here
+                        * sends every tree-miss lookup to garbage) */
 };
 static u32 g_qg_restored;static int qguard_plausible(u32 off, u64 v, u64 pgv)
 {
@@ -2853,6 +2867,7 @@ static u32 g_qg_restored;static int qguard_plausible(u32 off, u64 v, u64 pgv)
     case 0x6b8: return v == 0xffffffffffffffffULL;
     case 0x6c0: return v == 0;
     case 0x748: return v == pgv + 0xa80;
+    case 0x8f8: return v == pgv + 0x800;
     }
     return 0;
 }
@@ -2869,7 +2884,7 @@ static void stub_reseed(u8 *pg)
      * behind the 361-367 42M/s dlseq loop was the TDT_ORIG poisoning in
      * install_dispatcher_thunk (re-run install read our cons out of the
      * slot); that recovery stays default-ON. */
-    static const struct { u32 off; u32 len; u8 sig[5]; } regs[6] = {
+    static const struct { u32 off; u32 len; u8 sig[5]; } regs[7] = {
         { 0xa00, 0x50, { 0x65, 0x4C, 0x8B, 0x1C, 0x25 } }, /* gate stub */
         { 0xa80, 0x50, { 0x65, 0x4C, 0x8B, 0x1C, 0x25 } }, /* dthunk stub */
         { 0xf00, 0x90, { 0x9C, 0x50, 0x51, 0x52, 0x56 } }, /* cons+flag+orig */
@@ -2893,6 +2908,15 @@ static void stub_reseed(u8 *pg)
                      * (run 399: the builder trashed the 9-byte dispatcher
                      * ret target between install and dispatch — exec at
                      * 0x11047 faulted at [rdi]; LPADHEAL backstops races) */
+        { 0x800, 0xf0, { 0x49, 0xBB, 0x00, 0x00, 0x00 } }, /* ssnfix stub
+                     * (run 411: the C5DELIVER at 0x1480b1bc3 follows a
+                     * dispatch that ran garbage rax; the patched miss
+                     * path jmps [0x8f8] -> this stub — if the builder
+                     * trashed it every tree-miss lookup goes feral.
+                     * Sig = 49 BB + tbl imm low bytes (g_ssn_tbl is
+                     * pg+0x2000000 = 0x72000000).  Len 0xf0 excludes
+                     * TDT_SSNCNT 0x8f0 / TDT_SSNSLOT 0x8f8 so the
+                     * counter/slot are not snapshotted.) */
     };
     u64 pgv = (u64)(uintptr_t)pg;
     /* D2_NOSTUBRESEED=1: leave the builder's own stub installs standing
@@ -3757,6 +3781,9 @@ static void arena_mirror(void)
 /* veh-deliv (game-image exceptions -> Wine PE dispatcher): defined
  * below gate_ill_handler, needed by both handlers */
 static int g_novehdeliv;         /* D2_NOVEHDELIV kill switch */
+static int g_c5skip_off = 1;     /* run 423: C5SKIP suppressed a delivery
+                                  * the DRM handles (run 412 proof) —
+                                  * default OFF; D2_C5SKIP=1 re-enables */
 static u64 g_kued;               /* KiUserExceptionDispatcher */
 static void vehd_resolve(void);
 static int vehd_deliver(ucontext_t *uc, u64 rip, u32 code, u32 nparams,
@@ -6418,6 +6445,57 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
      * but the block bytes are garbage.  Rewrite them and re-enter at the
      * block start — the mov+ret then completes the landing contract. */
     if (page && rip >= page + 0x11040 && rip < page + 0x11049) {
+        /* run 415: two distinct pad faults.
+         * (a) rip = the block's mov (0x11040-0x11043): the block bytes
+         *     are builder trash -> rewrite + re-enter (the run-399 heal).
+         * (b) rip = the block's ret (0x11044): the dispatch COMPLETED
+         *     and the ret popped its true return — for the VMP
+         *     VM-internal dispatches that value is the VM's ENCODED
+         *     continuation (non-canonical; on Windows the #GP is the
+         *     VM-exit handled by the protection's own KUED handler,
+         *     which is why these strays are survivable there).  Deliver
+         *     the exception to KUED; if unhandled park the thread on
+         *     the engine-page spin (the DERAILREJECT 57K storm in run
+         *     415 froze the boot; run 413 survived one stray, so the
+         *     strays' poll/retry threads are not awaited). */
+        if (rip == page + 0x11044) {
+            if (vehd_deliver(uc, rip, 0xc0000005, 2, 0, 0))
+                return;
+            {
+                static volatile u32 lpad_parks;
+                u32 pn = __sync_fetch_and_add(&lpad_parks, 1);
+                u64 *pr = (u64 *)(page + TDT_PARKREG);
+                pr[0] = rip;  pr[1] = addr;
+                pr[2] = uc->uc_mcontext.gregs[REG_RAX];
+                pr[3] = uc->uc_mcontext.gregs[REG_RBX];
+                pr[4] = uc->uc_mcontext.gregs[REG_RCX];
+                pr[5] = uc->uc_mcontext.gregs[REG_RDX];
+                pr[6] = uc->uc_mcontext.gregs[REG_RSP];
+                uc->uc_mcontext.gregs[REG_RIP] = page + TDT_TAILPARK;
+                {   u64 rspv = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                    u64 rv = 0;
+                    mem_peek(rspv, &rv, 8);
+                dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                        "[%d] gate-segv: LPADPARK #%u rip=%llx addr=%llx "
+                        "rax=%llx rbx=%llx rcx=%llx rdx=%llx rsp=%llx "
+                        "[rsp]=%llx -> park %llx (KUED unhandled)\n",
+                        (int)getpid(), pn, (unsigned long long)rip,
+                        (unsigned long long)addr,
+                        (unsigned long long)
+                        (u64)uc->uc_mcontext.gregs[REG_RAX],
+                        (unsigned long long)
+                        (u64)uc->uc_mcontext.gregs[REG_RBX],
+                        (unsigned long long)
+                        (u64)uc->uc_mcontext.gregs[REG_RCX],
+                        (unsigned long long)
+                        (u64)uc->uc_mcontext.gregs[REG_RDX],
+                        (unsigned long long)rspv,
+                        (unsigned long long)rv,
+                        (unsigned long long)(page + TDT_TAILPARK));
+                }
+                return;
+            }
+        }
         static const u8 blk[9] = {
             0x48, 0x89, 0x04, 0x25,
             0x00, 0x10, 0x01, 0x70,                   /* mov [pg+0x11000],rax */
@@ -7150,7 +7228,12 @@ fwd:
                 if (__sync_fetch_and_add(&c5_logged, 1) == 0) {
                     u64 gr = (u64)uc->uc_mcontext.gregs[REG_RSP];
                     u64 ra = 0, head = 0, nod0 = 0, nod1 = 0;
+                    u8 ins[8] = { 0 };
+                    u8 pre32[0x20] = { 0 };
                     mem_peek(gr, &ra, 8);
+                    mem_peek(rip, ins, sizeof(ins));
+                    mem_peek(rip >= 0x20 ? rip - 0x20 : rip, pre32,
+                             sizeof(pre32));
                     /* run 404: the engine's keyed-lookup miss writes
                      * [node+X] with node=NULL.  Dump the key (rcx) and
                      * the dispatch-tree head (0x14b39aac8) + first two
@@ -7161,10 +7244,52 @@ fwd:
                         mem_peek(head, &nod0, 8);
                     if (nod0)
                         mem_peek(nod0, &nod1, 8);
+                    /* run 411: ssnfix state at fault time — did the stub
+                     * fire (ssncnt), is the slot intact, are the stub
+                     * bytes the 49 BB movabs prologue, miss flag, tree
+                     * root [0x14b319ad8]. */
+                    {
+                        u64 pgv = g_engine_page, slot = 0, root = 0;
+                        u32 ssncnt = 0;
+                        u8 stb[8] = { 0 };
+                        u8 flag = 0;
+                        u8 pch[3] = { 0 };
+                        u64 nodr = 0;
+                        if (pgv) {
+                            mem_peek(pgv + 0x8f0, &ssncnt, 4);
+                            mem_peek(pgv + 0x8f8, &slot, 8);
+                            mem_peek(pgv + 0x800, stb, 8);
+                        }
+                        mem_peek(0x14b319acdULL, &flag, 1);
+                        mem_peek(0x14b319ad8ULL, &root, 8);
+                        mem_peek(0x1480b177fULL, pch, 3);
+                        if (root)
+                            mem_peek(root, &nodr, 8);
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "  C5X pg=%llx ssncnt=%u slot=%llx "
+                                "stub=%02x%02x%02x%02x%02x%02x%02x%02x "
+                                "flag=%x root=%llx rootval=%llx "
+                                "psite=%02x%02x%02x head=%llx\n",
+                                (unsigned long long)pgv,
+                                (unsigned int)ssncnt,
+                                (unsigned long long)slot,
+                                stb[0], stb[1], stb[2], stb[3],
+                                stb[4], stb[5], stb[6], stb[7],
+                                (unsigned int)flag,
+                                (unsigned long long)root,
+                                (unsigned long long)nodr,
+                                pch[0], pch[1], pch[2],
+                                (unsigned long long)head);
+                    }
                     dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
                             "[%d] gate-segv: C5DELIVER err=%x i0=%llx "
                             "rip=%llx addr=%llx rsp=%llx [rsp]=%llx "
-                            "key=%llx tree=%llx/%llx/%llx\n",
+                            "rcx=%llx rbx=%llx rsi=%llx "
+                            "ins=%02x%02x%02x%02x%02x%02x%02x%02x "
+                            "pre=%02x%02x%02x%02x%02x%02x%02x%02x"
+                            "%02x%02x%02x%02x%02x%02x%02x%02x"
+                            "%02x%02x%02x%02x%02x%02x%02x%02x"
+                            "%02x%02x%02x%02x%02x%02x%02x%02x\n",
                             (int)getpid(), err, (unsigned long long)i0,
                             (unsigned long long)rip,
                             (unsigned long long)addr,
@@ -7172,9 +7297,93 @@ fwd:
                             (unsigned long long)ra,
                             (unsigned long long)
                             (u64)uc->uc_mcontext.gregs[REG_RCX],
-                            (unsigned long long)head,
-                            (unsigned long long)nod0,
-                            (unsigned long long)nod1);
+                            (unsigned long long)
+                            (u64)uc->uc_mcontext.gregs[REG_RBX],
+                            (unsigned long long)
+                            (u64)uc->uc_mcontext.gregs[REG_RSI],
+                            ins[0], ins[1], ins[2], ins[3],
+                            ins[4], ins[5], ins[6], ins[7],
+                            pre32[0], pre32[1], pre32[2], pre32[3],
+                            pre32[4], pre32[5], pre32[6], pre32[7],
+                            pre32[8], pre32[9], pre32[10], pre32[11],
+                            pre32[12], pre32[13], pre32[14], pre32[15],
+                            pre32[16], pre32[17], pre32[18], pre32[19],
+                            pre32[20], pre32[21], pre32[22], pre32[23],
+                            pre32[24], pre32[25], pre32[26], pre32[27],
+                            pre32[28], pre32[29], pre32[30], pre32[31]);
+                }
+                /* run 413/414/418: the node-release fault (rbx<0x1000,
+                 * the low page NOT PRESENT).  Run 423 overturned the
+                 * rationale: the "bv=0" the VEHDEL log prints is read
+                 * from fp+0x200 BEFORE the delivery (vehd_deliver
+                 * sigreturns into the KUED — the log cannot know the
+                 * result), and run 412 proves the bc3 delivery was
+                 * HANDLED (one VEHDEL, then the flow reached raw=55):
+                 * the 0xac node ptr is exception-based control flow BY
+                 * DESIGN and the DRM's own handler expects the fault.
+                 * C5SKIP (417-422) suppressed the delivery, the flow
+                 * fell into the VMP interpreter and wedged on the d4
+                 * (the trap chain = empty sentinels — the registration
+                 * never ran because THIS handler never ran).  The skip
+                 * is now env-gated OFF by default; D2_C5SKIP=1 restores
+                 * the old behavior for A/B runs. */
+                if (!g_c5skip_off &&
+                    rip >= 0x140000000ULL && rip < 0x148226000ULL &&
+                    (u64)uc->uc_mcontext.gregs[REG_RBX] < 0x1000ULL) {
+                    static volatile u32 c5_reps;
+                    u32 reps = __sync_fetch_and_add(&c5_reps, 1);
+                    u8 ci[3] = { 0 };
+                    int ilen = 0;
+                    mem_peek(rip, ci, 3);
+                    if (ci[0] == 0x48 && (ci[1] == 0x89 ||
+                                          ci[1] == 0x8B) &&
+                        (ci[2] >> 6) == 1)
+                        ilen = 4;   /* mov r/m64,r64 / r64,r/m64 */
+                    else if (ci[0] == 0x48 && ci[1] == 0x83 &&
+                             (ci[2] >> 6) == 1)
+                        ilen = 5;   /* op r/m64, imm8 */
+                    else if (ci[0] == 0xC6 && ci[1] == 0x83)
+                        ilen = 7;   /* mov byte [rbx+disp32],imm8
+                                     * (run 420: node epilogue store
+                                     * mov byte [rbx+0x878],1 at
+                                     * 0x1480b1be4 — undecoded, it fell
+                                     * to vehd_deliver and the KUED's
+                                     * bv=0 answer re-faulted it into a
+                                     * 337k-delivery loop) */
+                    if (ilen) {
+                        /* run 421: fabricate the loaded value too.  A
+                         * skipped 48 8B load leaves the DEST register
+                         * stale — in the node function the stale rcx
+                         * (the node ptr 0xa8) made
+                         *   lea rax,[rcx-1]; cmp rax,-3; ja
+                         * fall through into the release call at
+                         * 0x1480b1bd5, whose deep dispatch (rax=0x2b)
+                         * stormed the wine impl and wrecked the frame
+                         * (STUCKPARK via the encoded-ret derail).
+                         * Writing 0 to the dest = "node already
+                         * freed": the branch goes TAKEN (rcx-1 > -3
+                         * unsigned), the release call is skipped, and
+                         * the epilogue returns on the intact frame. */
+                        if (ci[0] == 0x48 && ci[1] == 0x8B) {
+                            static const int reg2greg[8] = {
+                                REG_RAX, REG_RCX, REG_RDX, REG_RBX,
+                                REG_RSP, REG_RBP, REG_RSI, REG_RDI
+                            };
+                            unsigned reg = (ci[2] >> 3) & 7;
+                            uc->uc_mcontext.gregs[reg2greg[reg]] = 0;
+                        }
+                        uc->uc_mcontext.gregs[REG_RIP] =
+                            (greg_t)(rip + ilen);
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "[%d] gate-segv: C5SKIP #%u rip=%llx "
+                                "-> %llx rbx=%llx (node op skipped)\n",
+                                (int)getpid(), reps + 1,
+                                (unsigned long long)rip,
+                                (unsigned long long)(rip + ilen),
+                                (unsigned long long)
+                                (u64)uc->uc_mcontext.gregs[REG_RBX]);
+                        return;
+                    }
                 }
                 if (vehd_deliver(uc, rip, 0xc0000005, 2, i0, addr))
                     return;
@@ -7187,7 +7396,53 @@ fwd:
          * Any fault that repeats at the SAME (rip,addr) 256+ times in a
          * row is a derailment in wine code: heal it like a wild jump. */
         if ((u64)rip == s_rip && (u64)addr == s_addr) {
-            if (++s_run >= 65536 && g_engine_page) {
+            if (++s_run >= 256 && g_engine_page) {
+                /* run 419: STORMWALK.  The deterministic stray dispatch
+                 * (rax=0x2b, rdx=KUED, rcx=0 — runs 415-419) crashes
+                 * INSIDE the wine impl (rip in ntdll.so, addr=0) and
+                 * re-faults forever: the true return is buried under
+                 * the impl's frame, derail_heal refuses (the ret slot
+                 * holds the DRM's encrypted continuation), and
+                 * STUCKPARK froze the boot thread (deny=0, state=0x0).
+                 * Scan the stack window for the OUTERMOST live
+                 * game-image code value (the dispatch's caller), resume
+                 * there with rax=c000001c — abandon the dispatch, let
+                 * the caller continue.  Park only if the scan finds
+                 * nothing. */
+                {
+                    u64 rsp2 = (u64)uc->uc_mcontext.gregs[REG_RSP];
+                    u64 last_k = 0, last_v = 0;
+                    if (rsp2 > 0x10000ULL && rsp2 < 0x800000000000ULL) {
+                        for (u64 k = 1; k <= 64; k++) {
+                            u64 v = 0;
+                            if (mem_peek(rsp2 + 8 * k, &v, 8) == 0)
+                                break;
+                            if (v >= 0x140000000ULL &&
+                                v < 0x148226000ULL) {
+                                last_k = k;
+                                last_v = v;
+                            }
+                        }
+                    }
+                    if (last_k && last_k > 1) {
+                        uc->uc_mcontext.gregs[REG_RAX] = 0xc000001cULL;
+                        uc->uc_mcontext.gregs[REG_RSP] =
+                            (greg_t)(rsp2 + 8 * (last_k + 1));
+                        uc->uc_mcontext.gregs[REG_RIP] =
+                            (greg_t)last_v;
+                        s_run = 0;
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "[%d] gate-segv: STORMWALK rip=%llx "
+                                "addr=%llx rax=0x2b? -> %llx rsp+%llx "
+                                "rax=c000001c (dispatch abandoned)\n",
+                                (int)getpid(),
+                                (unsigned long long)rip,
+                                (unsigned long long)addr,
+                                (unsigned long long)last_v,
+                                (unsigned long long)(8 * (last_k + 1)));
+                        return;
+                    }
+                }
                 /* run 163 safety net: derail_heal has been refusing (or
                  * its runaway guard tripped) and the same fault keeps
                  * repeating — park the thread on the engine-page spin
@@ -7897,6 +8152,7 @@ static void gate_segv_install(void)
     g_our_trap.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&g_our_trap.sa_mask);
     g_novehdeliv = getenv("D2_NOVEHDELIV") != NULL;
+    g_c5skip_off = getenv("D2_C5SKIP") == NULL;   /* run 423: default OFF */
     gate_segv_reassert();
 }
 
@@ -8589,6 +8845,31 @@ static void *gate_preinstall_thread(void *arg)
     u8 magic_b7 = getenv("D2_NOSTATIC") ? 0x90 : 0xC3;
     for (;;) {
         usleep(5000);
+        /* run 414: map the low 8KB RW.  The DRM's node-release path
+         * walks a garbage node (rbx=0xa8) whose page is NOT PRESENT
+         * (err=6 = user+write+NP) — every op faults, the KUED handler
+         * answers bv=0, and the delivery re-executes the fault forever
+         * (VEHDEL #1.5M in run 414, game spinning in its crash-retry
+         * sweep).  With the page mapped RW-zero the refcount reads 0,
+         * the `ja` skips the slow-release call, and the store
+         * completes: the node code runs through as a no-op. */
+        if (!g_lowmap_done) {
+            void *lm = mmap((void *)0, 0x2000,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                            -1, 0);
+            if (lm == (void *)0) {
+                g_lowmap_done = 1;
+                LOGF("lowmap: 0-0x2000 mapped RW (node ops safe)");
+            } else {
+                g_lowmap_done = 1;   /* mmap_min_addr blocks it — give
+                                      * up after the first try (the
+                                      * C5SKIP decode walk-out covers
+                                      * the node faults instead) */
+                LOGF("lowmap: mmap 0 FAILED errno=%d (giving up; "
+                     "C5SKIP covers node faults)", errno);
+            }
+        }
         if (!engine_page) {
             /* KUSD (0x7ffe0000) is mapped by wine's preloader, which runs
              * after our constructor — retry until it exists. */
@@ -8657,6 +8938,34 @@ static void *gate_preinstall_thread(void *arg)
          * them every beat (see stub_reseed) */
         if (engine_page)
             stub_reseed((u8 *)(uintptr_t)engine_page);
+        /* run 417/418: remap2 sanitizer.  The builder's template writes
+         * garbage into TDT_REMAP2 (0x4749 at index 0x23 in run 417,
+         * 0x1582 in run 418 — the latter inside the win32u band, so
+         * that allowance is GONE: remap2 outputs are game-service
+         * ntoskrnl SSNs, always <= 0x7ff, or 0xffff = miss).  Anything
+         * else is forced back to 0xffff (loud c000001c, never a wrong
+         * syscall). */
+        if (engine_page) {
+            static u32 remap2_fixed;
+            static int nlohi_logged;
+            u16 *rt = (u16 *)(uintptr_t)(engine_page + TDT_REMAP2);
+            if (!nlohi_logged) {
+                nlohi_logged = 1;
+                LOGF("nlo=%llx nhi=%llx (LPADFAIL gate)",
+                     *(volatile u64 *)(engine_page + TDT_NLO),
+                     *(volatile u64 *)(engine_page + TDT_NHI));
+            }
+            for (int ri = 0; ri < 2048; ri++) {
+                u16 v = rt[ri];
+                if (v != 0xffff && v > 0x7ff) {
+                    rt[ri] = 0xffff;
+                    remap2_fixed++;
+                }
+            }
+            if (remap2_fixed && (remap2_fixed & 255) == 1)
+                LOGF("remap2: %u garbage entries -> 0xffff",
+                     remap2_fixed);
+        }
         if (engine_page && !g_gp_nop_done) {
             if (builder_gp_nop() == 0)
                 g_gp_nop_done = 1;
@@ -8692,7 +9001,7 @@ static void *gate_preinstall_thread(void *arg)
                  * instead: pad = 0x7001104b (positive i32), block at
                  * pg+0x11040 (RWX) = stash rax at pg+0x11000, ret to the
                  * true return with rsp at the caller's post-call value. */
-                static const u8 stub[0x58] = {
+                static const u8 stub[0x60] = {
                     /* 00 */ 0x48, 0x83, 0xEC, 0x08,             /* sub rsp,8 */
                     /* 04 */ 0x48, 0xC7, 0x04, 0x24,
                              0x4B, 0x10, 0x01, 0x70,          /* mov qword [rsp],0x7001104b */
@@ -8715,8 +9024,25 @@ static void *gate_preinstall_thread(void *arg)
                     /* 4b */ 0xFF, 0x25,
                              0x4F, 0xFC, 0xFF, 0x8F,          /* jmp *[TDT_ORIG] */
                     /* 51 */ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
-                             0x90                             /* pad to 0x58 */
+                             0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+                             0x90, 0x90, 0x90                 /* pad to 0x60 */
                 };
+                /* run 416: stash the landing rsp (pg+0x11018) for the
+                 * LPADFAIL walk-out — a stray dispatch that crashes
+                 * INSIDE the wine impl loses the true return from its
+                 * stack; the stash lets the segv handler fabricate the
+                 * dispatch-failed return (rip=ret-stash, rsp=entry+8,
+                 * rax=c000001c) = the pre-proxy DERAILHEAL survival. */
+                {
+                    static const u8 rs[8] = { 0x48, 0x89, 0x24, 0x25,
+                                              0x18, 0x10, 0x01, 0x70 };
+                    memcpy((void *)0xE0000A51ULL, rs, sizeof(rs));
+                    /* retarget the final jmp (now at 0x59): disp32 from
+                     * 0x5f to TDT_ORIG (0x700006a0) */
+                    static const u8 j2[6] = { 0xFF, 0x25,
+                                              0x41, 0xFC, 0xFF, 0x8F };
+                    memcpy((void *)0xE0000A59ULL, j2, sizeof(j2));
+                }
                 memcpy((void *)0xE0000A00ULL, stub, sizeof(stub));
                 {   /* the dispatcher's ret target lives on the ENGINE page
                      * (positive under the i32 sign-extension); copy the
@@ -9060,6 +9386,21 @@ static void *gate_preinstall_thread(void *arg)
                 last_pre = pre;
                 last_ret = reta;
                 stash_logs++;
+            }
+        }
+        /* G2LOG raw diff (run 408): the gate-entry logger stores the
+         * RAW value each dispatch feeds the V3 gate (slot 5 = raw-eax).
+         * Diff-log changes so we see what every dispatch carries. */
+        if (engine_page) {
+            static u64 last_raw;
+            static u32 raw_logs;
+            u64 raw = 0;
+            mem_peek(engine_page + TDT_G2LOG + 5 * 8, &raw, 8);
+            if (raw != last_raw && raw_logs < 24) {
+                LOGF("g2raw: #%u raw=%llx", raw_logs,
+                     (unsigned long long)raw);
+                last_raw = raw;
+                raw_logs++;
             }
         }
         static int diag_beats;
