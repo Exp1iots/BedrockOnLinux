@@ -3956,15 +3956,15 @@ static volatile u32 g_dyni_ring_seq;
 static void dyni_arm_one(dyni_t *p, const char *nm, u64 a, u8 silent)
 {
     u8 chk = 0;
+    p->nm = nm;
+    p->silent = silent;
+    p->maxhits = silent ? DYNI_MAXHITS_SILENT : DYNI_MAXHITS;
     if (!a || p->armed || p->hits >= p->maxhits)
         return;
     if (!regt_peek(a, &chk, 1))
         return;
     p->a = a;
     p->orig = chk;
-    p->nm = nm;
-    p->silent = silent;
-    p->maxhits = silent ? DYNI_MAXHITS_SILENT : DYNI_MAXHITS;
     if (chk == 0xcc) {
         /* already trapped (P1: the DRM's planted int3) — arm only the
          * bookkeeping, the byte is already what we want */
