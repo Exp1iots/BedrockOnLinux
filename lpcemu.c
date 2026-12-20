@@ -2861,11 +2861,34 @@ static u64 install_engine(void)
         D[q++]=0xF0; D[q++]=0xFF; D[q++]=0x04; D[q++]=0x25;
         a3 = (u32)((u64)(uintptr_t)pg + TDT_TAILCNT);
         memcpy(D + q, &a3, 4); q += 4;                        /* lock inc TAILCNT */
+        /* run 302: deny the walk-critical SSNs here.  The DRM's derailed
+         * re-entries re-issue NtAllocateVirtualMemory (0x18) and
+         * NtQueryInformationThread (0x25, stub-verified) with scrambled
+         * args.  With the contract fix they now reach wine's real impls:
+         * the query with a stack-valid buffer SUCCEEDS, so the walk's
+         * expected-failure exit never fires and it marches forever at
+         * 14K/s (run 302: 2.8M denies, no park); with a wild buffer it
+         * faults inside the impl (runs 299/300/301).  Run 298 is the
+         * proof both can fail fast: its old dthunk remapped them wrong
+         * (c000001c) and the boot passed.  The wine loader allocates
+         * unix-side, not through these stubs, and the DRM's legit paths
+         * (dat-open 0x55 via the tree/gate, arena allocs via the tails)
+         * do not enter here.  Deny = c000000d, plain ret ([rsp] here is
+         * the wine-stub return). */
+        D[q++]=0x3D; { u32 v = 0x18; memcpy(D + q, &v, 4); } q += 4;
+                                                              /* cmp $0x18,%eax */
+        D[q++]=0x74; D[q++]=0x10;                             /* je .deny (+16) */
+        D[q++]=0x3D; { u32 v = 0x25; memcpy(D + q, &v, 4); } q += 4;
+                                                              /* cmp $0x25,%eax */
+        D[q++]=0x74; D[q++]=0x09;                             /* je .deny (+9) */
         D[q++]=0x4C; D[q++]=0x89; D[q++]=0xDA;                /* mov %rdx,%r11 */
         a3 = (u32)((u64)(uintptr_t)pg + TDT_ORIG -
                    ((u64)(uintptr_t)pg + 0xa80 + q + 6));
         D[q++]=0xFF; D[q++]=0x25;
         memcpy(D + q, &a3, 4); q += 4;                        /* jmp *[TDT_ORIG] */
+        D[q++]=0xB8; D[q++]=0x0D; D[q++]=0x00; D[q++]=0x00; D[q++]=0xC0;
+                                                              /* .deny: mov eax,c000000d */
+        D[q++]=0xC3;                                          /* ret */
         if (q > 0x48)
             LOGF("dispatch-stub: dthunk stub len %d unexpected", q);
         /* NOTE (run 299): the dthunk OK/FWD jmps are repointed to pg+0xa80
