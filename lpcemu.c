@@ -3993,17 +3993,20 @@ static void dyni_arm(void)
     u64 orig;
     if (!pg)
         return;
+    /* engine-page probes need no TDT_ORIG — arm them even before the
+     * dispatcher slot is filled (run 315: [TDT_ORIG] was still 0 at
+     * PRETK time and the whole set went unarmed) */
+    dyni_arm_one(&dyni_pg, "PG-gatestub", pg + 0xa00, 1);
+    dyni_arm_one(&dyni_p2, "P2-v3refuse", pg + 0x48, 0);
     orig = *(volatile u64 *)(pg + TDT_ORIG);
     if (!orig)
         return;
-    dyni_arm_one(&dyni_pg, "PG-gatestub", pg + 0xa00, 1);
     dyni_arm_one(&dyni_p0, "P0-dispentry", orig + 0x0, 1);
     dyni_arm_one(&dyni_p5, "P5-postlimit", orig + 0x15c, 1);
     dyni_arm_one(&dyni_p3, "P3-hookhead", orig + 0x317, 1);
     dyni_arm_one(&dyni_p4h, "P4h-hookcall", orig + 0x348, 1);
     dyni_arm_one(&dyni_p4d, "P4d-directcall", orig + 0x1ab, 1);
     dyni_arm_one(&dyni_p1, "P1-dispreject", orig + 0x368, 1);
-    dyni_arm_one(&dyni_p2, "P2-v3refuse", pg + 0x48, 0);
 }
 
 static int dyni_trap(ucontext_t *uc)
@@ -7403,6 +7406,9 @@ static void *gate_preinstall_thread(void *arg)
         /* regi: transient int3 probes on the init chain (D2_REGINT3=1;
          * armed once the init's arena is live) */
         regi_arm();
+        /* dyni: dispatch-gap probes (run 315: also retried from this
+         * beat — [TDT_ORIG] can fill AFTER the one-shot PRETK arm) */
+        dyni_arm();
         /* ssnfix: seed the DRM SSN-tree miss path (run 295; kill-switch
          * D2_NOSSNFIX) */
         ssnfix_arm();
