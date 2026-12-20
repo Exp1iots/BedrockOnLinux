@@ -3994,11 +3994,27 @@ static void dyni_arm(void)
     u64 orig;
     if (!pg)
         return;
-    /* engine-page probes need no TDT_ORIG — arm them even before the
-     * dispatcher slot is filled (run 315: [TDT_ORIG] was still 0 at
-     * PRETK time and the whole set went unarmed) */
+    /* engine-page probes: our own RWX page, safe to hold through the
+     * whole boot — armed from the 5ms beat and from PRETK */
     dyni_arm_one(&dyni_pg, "PG-gatestub", pg + 0xa00, 1);
     dyni_arm_one(&dyni_p2, "P2-v3refuse", pg + 0x48, 0);
+    orig = *(volatile u64 *)(pg + TDT_ORIG);
+    if (!orig)
+        return;
+    /* WINE-TEXT probes: NEVER hold through the DRM init — runs 319/320
+     * stalled before the dat-open with these armed from the beat (the
+     * DRM checksums ntdll; it plants its own cc at +0x368, so it knows
+     * what belongs).  Arm them only from the PRETK/AFSTAT regi hits,
+     * when the dat-open is already in flight and the init's integrity
+     * sweeps are behind us.  dyni_arm_disp() does that. */
+}
+
+static void dyni_arm_disp(void)
+{
+    u64 pg = g_engine_page;
+    u64 orig;
+    if (!pg)
+        return;
     orig = *(volatile u64 *)(pg + TDT_ORIG);
     if (!orig)
         return;
@@ -4052,9 +4068,10 @@ static int dyni_trap(ucontext_t *uc)
         if (!want) {
             /* run 318: the dispatcher entry sees EVERY DRM-path
              * dispatch (200000 hits in minutes).  Non-dat-open
-             * dispatches pass through untouched: re-arm and resume. */
+             * dispatches pass through untouched: the cc byte was
+             * never disturbed, so just re-arm and resume — no
+             * regi_write in the hot path (run-258 mprotect lesson) */
             p->armed = 1;
-            regi_write(site, 0xcc);
             return 1;
         }
     }
@@ -4238,6 +4255,10 @@ static int regi_trap(ucontext_t *uc)
                     u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
                     u64 f[2], io[2];
                     u32 sa[3];
+                    /* attempt 1 failed: arm the wine-text probes now so
+                     * the retry loop's attempts are traced (run 315:
+                     * [TDT_ORIG] can still be 0 at PRETK) */
+                    dyni_arm_disp();
                     /* run 314: the dispatch snapshot still holds THIS
                      * dat-open's frame at post-thunk time (nothing
                      * else dispatches in between) — G2LOG[5] is the
@@ -4362,8 +4383,11 @@ static int regi_trap(ucontext_t *uc)
                     char us[0x61];
                     /* run 314: arm the dispatch-gap probes NOW — the
                      * very next thing this thread does is enter the
-                     * V3/dispatcher chain for the dat-open. */
+                     * V3/dispatcher chain for the dat-open.  The wine-
+                     * text probes must NOT hold through the init (runs
+                     * 319/320 stalled), so they arm only here. */
                     dyni_arm();
+                    dyni_arm_disp();
                     oa[0] = oa[1] = oa[2] = oa[3] = 0;
                     regt_peek(rbp - 0x51, oa, sizeof(oa));
                     f[0] = f[1] = 0;
