@@ -2451,7 +2451,16 @@ static int build_remap_table(u8 *pg)
         u16 *rt2 = (u16 *)(pg + TDT_REMAP2);
         for (int i = 0; i < 2048; i++)
             rt2[i] = 0xffff;
+        /* D2_NOIDENT2 (run 277): keep the table ALL-DENIED — the runs
+         * 270-276 matrix proved every DRM info call that succeeds with
+         * wine-shaped data poisons the cascade (system module walk val 54
+         * -> dispatch trampoline 0x1480caf4e c0000005 storm; Ldr walk
+         * val 63 -> wine-garbage desc cells -> no arena; suspend val 245
+         * -> frozen desc).  The DRM only progresses when its queries
+         * FAIL and it falls back to internal defaults — the old
+         * all-0xffff table's accidental behavior. */
         int ident = 0;
+        if (!getenv("D2_NOIDENT2"))
         for (u32 j = 0; j < nn; j++) {
             if (nstab[j].ssn < 2048) {
                 rt2[nstab[j].ssn] = nstab[j].ssn;
