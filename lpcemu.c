@@ -8108,6 +8108,12 @@ static void vehd_copy_xstate(u8 *dst, u8 *src, u64 mask)
  * (ctx+0x48) ... dr[3]=Dr3, dr[4]=Dr6 (0x68), dr[5]=Dr7 (0x70). */
 static volatile u64 g_vehd_dr0, g_vehd_dr6, g_vehd_dr7;
 static volatile int g_vehd_drs;   /* armed by the d4 path, consumed once */
+/* run 445: post-D4DB second-phase chance — the acceptance resumes AT the
+ * site, the d4 re-executes (#UD), and THAT trap must reach the VEH's
+ * opmap branch (c000001d) once instead of D4SKIP.  Set by the D4DB block,
+ * consumed by the d4tab skip branch. */
+static volatile u64 g_d4c1d_rip;
+static volatile int g_d4c1d_arm;
 
 /* Rewrites the sigframe to resume at KiUserExceptionDispatcher over the
  * frame; the kernel's sigreturn performs the switch, which restores the
@@ -8410,7 +8416,39 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
                 for (int di = 0; di < 16; di++)
                     if (!d4tab[di].rip) { found = di; break; }
             u32 dn = (found >= 0) ? ++d4tab[found].n : 1;
-            if (dn >= 2) {
+            if (dn >= 2 && g_d4c1d_arm && g_d4c1d_rip == rip) {
+                g_d4c1d_arm = 0;     /* run 445: the D4DB acceptance con-
+                                      * sumed the fabricated #DB and the
+                                      * VEH's resume-at-site semantics
+                                      * re-executed the d4 — this #UD is
+                                      * the opmap branch's input (map C
+                                      * keyed by rip, refcount-gated
+                                      * handler 0x147f9f90c).  Deliver it
+                                      * ONCE; if map C lacks the key the
+                                      * not-found path returns -1 (con-
+                                      * tinue-exec) and the refault lands
+                                      * here with the flag clear -> the
+                                      * skip (bounded: one declined
+                                      * delivery). */
+                {
+                    static volatile u32 d4c1d_cnt;
+                    u32 cn = __sync_fetch_and_add(&d4c1d_cnt, 1);
+                    if (cn < 20 || (cn & 1023) == 0)
+                        dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                                "[%d] gate-ill: D4C1D #%u rip=%llx "
+                                "(post-D4DB second phase -> c000001d "
+                                "delivery)\n",
+                                (int)getpid(), cn + 1,
+                                (unsigned long long)rip);
+                }
+                /* deliver HERE, not by falling through: below sits the
+                 * D4DB block, which sees the same d4 bytes with
+                 * g_vehd_drs already consumed and would re-deliver
+                 * 0x80000004 (accept -> resume-at-site -> refault ->
+                 * re-arm -> loop forever, c000001d never reached) */
+                if (vehd_deliver(uc, rip, 0xc000001d, 0, 0, 0))
+                    return;
+            } else if (dn >= 2) {
                 u8 b[2] = { 0 };
                 int len = 1;     /* 1-byte trap ops (1f/27/3f/60/...) —
                                   * run 431: the len=2 default skipped 2
@@ -8456,6 +8494,10 @@ static void gate_ill_handler(int sig, siginfo_t *info, void *uctx_)
                 g_vehd_dr7 = 0x401ULL;        /* L0+LE (the VEH's disarm
                                                * keeps 0x400 = LE) */
                 g_vehd_drs = 1;
+                g_d4c1d_rip = rip;            /* the re-executed d4 gets one
+                                               * c000001d delivery (opmap
+                                               * branch chance) */
+                g_d4c1d_arm = 1;
                 {
                     u32 n = __sync_fetch_and_add(&d4db_cnt, 1);
                     if (n < 20 || (n & 1023) == 0)
@@ -10307,9 +10349,16 @@ static NTSTATUS wrap_NtTerminateProcess(HANDLE handle, long exit_code)
 
 static NTSTATUS wrap_NtTerminateThread(HANDLE handle, long exit_code)
 {
+    /* run 452: a wedged boot spun this wrapper ~380k times/sec (wine
+     * thread-exit retrying) and the unconditional LOGF filled /tmp
+     * (tmpfs = RAM) twice in minutes.  Throttle: first 50, then one
+     * per 65536th call. */
+    static volatile u32 ntt_log_cnt;
+    u32 ln = __sync_fetch_and_add(&ntt_log_cnt, 1);
     if (g_noterm < 0) g_noterm = getenv("D2_NOTERM") ? 1 : 0;
-    LOGF("NtTerminateThread: caller=%p handle=%p code=%lx",
-         __builtin_return_address(0), handle, (long)exit_code);
+    if (ln < 50 || (ln & 0xffff) == 0)
+        LOGF("NtTerminateThread: caller=%p handle=%p code=%lx",
+             __builtin_return_address(0), handle, (long)exit_code);
     if (g_noterm) {
         int off_thread = handle && handle != (HANDLE)-1 && handle != (HANDLE)-2;
         int suicide = ((unsigned long)exit_code & 0xffffffffUL) == 0xc0000005UL;
