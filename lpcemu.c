@@ -1567,6 +1567,10 @@ static int engine_slot_write(u64 val)
  * layout stays as proven.) */
 #define TDT_CODE     0x500
 #define TDT_ORIG     0x6a0
+static u64 g_orig_known;   /* install-time wine dispatcher (run 366: the
+                            * 0x6a0 qguard's fallback seed — the builder's
+                            * template trashes TDT_ORIG before any beat can
+                            * snapshot a plausible value) */
 #define TDT_NLO      0x6a8
 #define TDT_NHI      0x6b0
 #define TDT_WLO      0x6b8   /* win32u.dll PE extent (win32k syscall stubs) */
@@ -1749,6 +1753,9 @@ static int engine_slot_write(u64 val)
 static volatile int g_thunk_installed;
 static volatile int g_remap_built;   /* true {index -> wine SSN} table in place */
 static volatile int g_gp_nop_done;   /* builder GP1/GP2 stores NOPed */
+static volatile int g_seedp_done;    /* desc-query fail branch uses rdi */
+static volatile int g_lpad_done;     /* 0xe0000a00 syscall proxy mapped */
+static volatile int g_lpad_stash_seen; /* proxy result logged once */
 static volatile int g_tail_heal;     /* raw-tail heal stub installed */
 static volatile u32 g_tail_patched;  /* raw tails rewritten so far */
 /* Slot addresses (P+10) of every tail we patched.  The patch is a
@@ -1766,12 +1773,63 @@ static volatile int g_cons_arm;      /* hook thread wants the console
                                       * trampoline flag set once the engine
                                       * page exists (game process only) */
 
+/* RUN 384: install-time body snapshot.  The builder replaced the thunk
+ * body (0x505+) WITHIN the pre-first-beat window — the beat-time
+ * sig-gated snapshot in stub_reseed never saw our bytes, so no restore
+ * ever fired and the builder's body ran the whole boot: it fake-succeeds
+ * the dat-open dispatch (its own deny table) leaving iosb/handle
+ * untouched (AFSTAT datslot st=0/iosb garbage/h=0), the L1res
+ * check-open reads -1, the nameobjs keep len=0, FIND1 looks up an
+ * empty name, and the registration starves into the 0x15cb
+ * crash-retry sweep.  Snapshot the body HERE (entry patch in place,
+ * logger live) and let stub_reseed region 4 restore from it. */
+static u8 g_body_snap[0x120];
+static int g_body_have;
+static u64 g_body_snap_seq;
+
 static int install_dispatcher_thunk(u8 *pg)
 {
     u64 orig = 0;
-    if (!mem_peek(TDT_SLOT, &orig, 8) || !orig) {
+    if (g_orig_known) {
+        /* run 367: this function re-runs (beat retries, wine re-init);
+         * a previous pass already rewrote TDT_SLOT to our cons
+         * trampoline, so re-peeking the slot yields pg+0xf00 — planting
+         * it into TDT_ORIG closed the dispatch loop
+         * 0x500 -> logger -> 0x55d -> cons -> 0x500 at 42M/s.  Keep the
+         * first-resolved dispatcher for the process lifetime. */
+        orig = g_orig_known;
+    } else if (!mem_peek(TDT_SLOT, &orig, 8) || !orig ||
+               ((u64)(uintptr_t)pg <= orig &&
+                orig < (u64)(uintptr_t)pg + 0x2000000)) {
         LOGF("dthunk: [0x7ffe1000] not ready (peek fail or 0)");
         return -1;
+    }
+    if ((u64)(uintptr_t)pg <= orig &&
+        orig < (u64)(uintptr_t)pg + 0x2000000) {
+        /* slot holds an in-page pointer (our cons or builder trash):
+         * recover the true wine dispatcher from the unix ntdll.so
+         * mapping (dispatcher head = ntdll.so base + 0x40e1c) */
+        u64 nbase = 0;
+        FILE *fm2 = fopen("/proc/self/maps", "r");
+        char line2[512];
+        while (fm2 && fgets(line2, sizeof(line2), fm2)) {
+            u64 a, b;
+            if (sscanf(line2, "%lx-%lx", &a, &b) != 2) continue;
+            if (strstr(line2, "x86_64-unix/ntdll.so") &&
+                strstr(line2, "r--p") && (a & 0xfff) == 0) {
+                nbase = a;
+                break;
+            }
+        }
+        if (fm2) fclose(fm2);
+        if (!nbase) {
+            LOGF("dthunk: slot in-page and no ntdll.so base — retrying");
+            return -1;
+        }
+        orig = nbase + 0x40e1c;
+        LOGF("dthunk: slot in-page (%lx) — recovered dispatcher %lx "
+             "from ntdll.so base %lx", (u64)(uintptr_t)pg + TDT_CONS,
+             orig, nbase);
     }
     /* PE ntdll.dll extent (stub slow-path return addresses).  Wine maps
      * the PE headers file-backed but the TEXT as a contiguous ANON r-x
@@ -2034,6 +2092,12 @@ static int install_dispatcher_thunk(u8 *pg)
               s32 rr = (s32)((u64)lg - ((u64)(pg + TDT_CODE) + 5));
               memcpy(ent + 1, &rr, 4);
               memcpy(t, ent, 5);
+              /* RUN 384: install-time body snapshot (see g_body_snap) —
+               * the beat-time sig gate loses the race to the builder's
+               * first body overwrite */
+              memcpy(g_body_snap, t, sizeof(g_body_snap));
+              g_body_have = 1;
+              g_body_snap_seq++;
               LOGF("dthunk: dispatch logger at %lx ring=%lx entry->%lx (%dB)",
                    (u64)lg, (u64)ring, (u64)lg, n); }
         }
@@ -2155,6 +2219,7 @@ static int install_dispatcher_thunk(u8 *pg)
         }
     }
     *(u64 *)(pg + TDT_ORIG) = orig;
+    g_orig_known = orig;   /* run 366: qguard 0x6a0 fallback seed */
     *(u64 *)(pg + TDT_NLO)  = nlo;
     *(u64 *)(pg + TDT_NHI)  = nhi;
     *(u64 *)(pg + TDT_WLO)  = wlo;
@@ -2715,6 +2780,35 @@ static void remap2_reseed(u8 *pg)
     u16 *rt2 = (u16 *)(pg + TDT_REMAP2);
     for (int i = 0; i < g_reseed_n; i++)
         rt2[g_reseed[i].val] = g_reseed[i].ssn;
+    /* RUN 383: the builder's build also fills the 4KB true-index deny
+     * table at TDT_ZERO (0xe000) — 993 bits observed live — with ITS
+     * fake-success policy.  Our thunk's SPINOK bt reads that table, so
+     * every seeded SSN with a builder-set bit (0x55 NtCreateFile among
+     * them) was fake-succeeded by OUR OWN body: the dat-open "succeeded"
+     * with st=0, iosb untouched, h=0 — the L1res check-open then read
+     * -1 (LFAIL), the nameobjs kept len=0, FIND1 looked up an empty
+     * name, and the whole registration starved into the 0x15cb
+     * crash-retry + sweep death.  An env seed means "dispatch this SSN
+     * for real" — clear its builder bit from every beat so the seed
+     * wins over the builder's deny policy. */
+    {
+        static u32 bm_scrubbed;
+        u8 *bm = pg + TDT_ZERO;
+        for (int i = 0; i < g_reseed_n; i++) {
+            u32 ssn = g_reseed[i].val;
+            if (ssn < 2048) {
+                u8 *b = bm + (ssn >> 3);
+                u8 m = (u8)(1u << (ssn & 7));
+                if (*b & m) {
+                    *b &= (u8)~m;
+                    if (bm_scrubbed < 8 || (bm_scrubbed & 255) == 0)
+                        LOGF("remap2-reseed: bitmap bit %x cleared "
+                             "(builder deny, #%u)", ssn, bm_scrubbed + 1);
+                    bm_scrubbed++;
+                }
+            }
+        }
+    }
 }
 
 /* ---- stub reseed (runs 361-363) ------------------------------------ *
@@ -2731,18 +2825,91 @@ static void remap2_reseed(u8 *pg)
  * Snapshot each stub region the first beat its build signature reads
  * correct, re-apply every beat, and keep the slot pointer aimed at the
  * cons trampoline. */
-static u8 g_stub_snap[3][0x90];
-static int g_stub_have[3];
+static u8 g_stub_snap[6][0x120];
+static int g_stub_have[6];
 static u32 g_stub_restored, g_stub_zeroed;
+/* qword guards (run 365): the builder's template memcpy also rewrites
+ * TDT_ORIG (0x6a0) — observed holding pg+0xf00 (its own cons stub
+ * pointer) — which turns every ntdll-caller forward (dthunk 0x55d
+ * `jmp [TDT_ORIG]`, the 0xa00/0xa80 stubs' final hop, the cons exit)
+ * into a jump back INTO the gate: 0x500 -> logger -> 0x55d -> cons ->
+ * 0x500, a 42M/s dlseq-only spin (OKCNT/FWDCNT/lastssn/DIAGCNT all
+ * frozen, DLRING tail constant: wine stub 0x6ffffff79245, ssn 0x51
+ * NtQuerySection, runs 361-365 stalls).  Snapshot each guard qword the
+ * first beat it reads plausible, re-apply every beat. */
+static struct { u32 off; u64 val; int have; } g_qguards[] = {
+    { 0x6a0, 0, 0 },   /* TDT_ORIG: wine dispatcher */
+    { 0x6a8, 0, 0 },   /* caller range lo1 (ntdll PE base) */
+    { 0x6b0, 0, 0 },   /* caller range hi1 */
+    { 0x6b8, 0, 0 },   /* caller range lo2 (-1 sentinel) */
+    { 0x6c0, 0, 0 },   /* caller range hi2 (0 sentinel) */
+    { 0x748, 0, 0 },   /* TDT_FWDSTUB -> pg+0xa80 */
+};
+static u32 g_qg_restored;static int qguard_plausible(u32 off, u64 v, u64 pgv)
+{
+    switch (off) {
+    case 0x6a0: return v && !(v >= pgv && v < pgv + 0x2000000);
+    case 0x6a8: case 0x6b0: return v != 0;
+    case 0x6b8: return v == 0xffffffffffffffffULL;
+    case 0x6c0: return v == 0;
+    case 0x748: return v == pgv + 0xa80;
+    }
+    return 0;
+}
 static void stub_reseed(u8 *pg)
 {
-    static const struct { u32 off; u32 len; u8 sig[5]; } regs[3] = {
+    /* DEFAULT ON.  A/B evidence across runs 361-374: with the regions
+     * left to the builder (361-363, 374) every KUSD-routed call faults
+     * inside the builder's cons bytes (rip=pg+0xf04, addr=0x19/0x2c) at
+     * ~100 heals/s until the terminate guard wins; with our snapshots
+     * restored (369/370) the dispatches FLOW (deny counter live, no
+     * heal storm).  The one-time ring/diag zero below was REMOVED — it
+     * wiped the builder's template data mid-build and correlates with
+     * the instant _exit(0) boot deaths (368/371/372/373).  The real bug
+     * behind the 361-367 42M/s dlseq loop was the TDT_ORIG poisoning in
+     * install_dispatcher_thunk (re-run install read our cons out of the
+     * slot); that recovery stays default-ON. */
+    static const struct { u32 off; u32 len; u8 sig[5]; } regs[6] = {
         { 0xa00, 0x50, { 0x65, 0x4C, 0x8B, 0x1C, 0x25 } }, /* gate stub */
         { 0xa80, 0x50, { 0x65, 0x4C, 0x8B, 0x1C, 0x25 } }, /* dthunk stub */
         { 0xf00, 0x90, { 0x9C, 0x50, 0x51, 0x52, 0x56 } }, /* cons+flag+orig */
+        { 0xd00, 0x70, { 0x9C, 0x50, 0x51, 0x52, 0x56 } }, /* dispatch logger
+                     * (run 369: the builder trashed it too — every gate
+                     * dispatch then SIGSEGVs at rip=pg+0xd01 inside the
+                     * heal loop, fwd frozen at 237, terminate guard wins) */
+        { 0x500, 0x120, { 0xE9, 0xFB, 0x07, 0x00, 0x00 } }, /* dthunk body
+                     * (runs 370-381: the builder replaces 0x505+ with its
+                     * own dispatch body while keeping our logger entry at
+                     * 0x500; ITS body fake-succeeds win32u SSN 0x15cb via
+                     * a bitmap deny — FAKECNT(0x6e0) climbs ~670/s, the
+                     * game's call never executes, crash-retry loop, then
+                     * the 0x2c/0x19 terminate/read-vm sweep and death at
+                     * ~26s.  Our body FWDs 0x15cb to wine's real win32u
+                     * dispatcher (0x800..0xffff -> FWD, run 246 fix;
+                     * live win32u limit 0x604 > 0x5cb).  Sig = the entry
+                     * jmp 0x500->0xd00: E9 + rel32 0x7fb (page base
+                     * fixed at 0x70000000).) */
+        { 0x11040, 9, { 0x48, 0x89, 0x04, 0x25, 0x00 } }, /* lpad stash blk
+                     * (run 399: the builder trashed the 9-byte dispatcher
+                     * ret target between install and dispatch — exec at
+                     * 0x11047 faulted at [rdi]; LPADHEAL backstops races) */
     };
-    for (int i = 0; i < 3; i++) {
+    u64 pgv = (u64)(uintptr_t)pg;
+    /* D2_NOSTUBRESEED=1: leave the builder's own stub installs standing
+     * (runs 356-360 posture — its plumbing carried the boot to the
+     * dat-open; with orig fixed the trash looks like replacement, not
+     * corruption).  Qguards + ring zero stay armed. */
+    int do_regions = !getenv("D2_NOSTUBRESEED");
+    for (int i = 0; do_regions &&
+         i < (int)(sizeof(regs) / sizeof(regs[0])); i++) {
         u8 *p = pg + regs[i].off;
+        /* region 4 (the body @0x500): the install-time snapshot beats
+         * the builder's first overwrite — arm from it directly, the
+         * beat-time sig gate never wins that race (run 384) */
+        if (i == 4 && !g_stub_have[4] && g_body_have) {
+            memcpy(g_stub_snap[4], g_body_snap, regs[4].len);
+            g_stub_have[4] = 1;
+        }
         if (!g_stub_have[i]) {
             if (memcmp(p, regs[i].sig, 5) == 0) {
                 memcpy(g_stub_snap[i], p, regs[i].len);
@@ -2751,6 +2918,20 @@ static void stub_reseed(u8 *pg)
             continue;
         }
         if (memcmp(p, g_stub_snap[i], regs[i].len) != 0) {
+            /* region 4 (the body): restoring it mid-build DEADLOCKS the
+             * builder — run 385: with our body back at 0x505 from ~14s
+             * the builder spun forever (no game-origin dispatch, dlseq
+             * frozen at wine-stub PASS calls, deny table 0xe000 never
+             * filled, boot alive but inert at 85s+).  Its build-phase
+             * self-checks need ITS body standing.  Restore ours only
+             * once the build wrote its deny policy (0xe000 nonzero) —
+             * the dat-open retries then route through OUR body where
+             * the seeded remap2[0x55]=0x55 dispatches for real. */
+            if (i == 4) {
+                u64 bm0 = *(volatile u64 *)(pg + TDT_ZERO);
+                if (!bm0)
+                    continue;
+            }
             memcpy(p, g_stub_snap[i], regs[i].len);
             if (g_stub_restored < 8 || (g_stub_restored & 255) == 0)
                 LOGF("stub-reseed: region %d @%x restored (#%u)",
@@ -2758,26 +2939,51 @@ static void stub_reseed(u8 *pg)
             g_stub_restored++;
         }
     }
-    /* the KUSD slot must keep pointing at the cons trampoline */
-    {
+    for (int i = 0; i < (int)(sizeof(g_qguards) / sizeof(g_qguards[0]));
+         i++) {
+        u64 cur = *(volatile u64 *)(pg + g_qguards[i].off);
+        if (!g_qguards[i].have) {
+            if (qguard_plausible(g_qguards[i].off, cur, pgv)) {
+                g_qguards[i].val = cur;
+                g_qguards[i].have = 1;
+            } else if (g_qguards[i].off == 0x6a0 && g_orig_known &&
+                       (g_orig_known < (u64)(uintptr_t)pg ||
+                        g_orig_known >= (u64)(uintptr_t)pg + 0x2000000)) {
+                /* the builder's template memcpy trashed TDT_ORIG before
+                 * any beat could snapshot it (run 366: no plausible
+                 * value ever appears) — arm from the install-time
+                 * dispatcher instead */
+                g_qguards[i].val = g_orig_known;
+                g_qguards[i].have = 1;
+            }
+            continue;
+        }
+        if (cur != g_qguards[i].val) {
+            *(volatile u64 *)(pg + g_qguards[i].off) = g_qguards[i].val;
+            if (g_qg_restored < 8 || (g_qg_restored & 255) == 0)
+                LOGF("stub-reseed: qguard @%x %lx -> %lx (#%u)",
+                     g_qguards[i].off, cur, g_qguards[i].val,
+                     g_qg_restored + 1);
+            g_qg_restored++;
+        }
+    }
+    /* the KUSD slot must keep pointing at the cons trampoline — only
+     * AFTER the thunk install (run 367: writing cons into the slot
+     * before wine's dispatcher pointer appeared made the thunk install
+     * read OUR cons as the wine dispatcher and plant it into TDT_ORIG —
+     * the 42M/s dlseq self-loop).  Never touch a zero slot either. */
+    if (g_thunk_installed && !getenv("D2_NOSTUBRESEED")) {
         u64 want = (u64)(uintptr_t)pg + TDT_CONS, cur = 0;
         mem_peek(TDT_SLOT, &cur, 8);
-        if (cur != want) {
+        if (cur && cur != want) {
             slot_write(TDT_SLOT, want);
             LOGF("stub-reseed: slot %lx -> %lx", cur, want);
         }
     }
-    /* one-time: the builder also trashed the logging rings and diag
-     * arrays (dlseq/DLRING/diag read as builder bytes post-build, so the
-     * harness's dcf showed 2.3e9) — zero them once the stub snapshots
-     * are all in so the counters mean something again */
-    if (!g_stub_zeroed && g_stub_have[0] && g_stub_have[1] &&
-        g_stub_have[2]) {
-        memset(pg + 0xbf8, 0, 0x68);          /* DLSEQ + DLRING */
-        memset(pg + 0x1000, 0, 0x4000);       /* DIAGCNT + DIAGFAIL */
-        g_stub_zeroed = 1;
-        LOGF("stub-reseed: rings+diag zeroed (builder trash cleared)");
-    }
+    /* (run 374 decision: the one-time DLSEQ/DLRING/DIAG zero is GONE —
+     * it wiped the builder's template data mid-build and correlates with
+     * the instant _exit(0) boot deaths; the harness reads builder bytes
+     * in those slots post-build, which is cosmetic only.) */
 }
 
 /* ---- builder gate_ptr store NOPs (run 133 addresses) --------------- *
@@ -2835,6 +3041,55 @@ static int builder_gp_nop(void)
     direct_peek(INIT_STORE_GP1, cur, 7);
     LOGF("builder-gp: GP1 %lx + GP2 %lx -> NOP (readback %02x%02x)",
          (u64)INIT_STORE_GP1, (u64)INIT_STORE_GP2, cur[0], cur[1]);
+    return 0;
+}
+
+/* RUN 388: the desc-query caller's fail branch seeds the desc cells with
+ * the DRM-blob base (r13) at 0x147ebdc1c (mov rax,r13), which the chain
+ * writer propagates as {seed,0} -> the name objects get len=0 and every
+ * dat-open unistr comes out truncated.  The DQFAIL-WIN handler fills the
+ * out-struct at [rdi] with the Windows-shaped {ImageBase,SizeOfImage,
+ * ImageBase}; swap the seed load for a load of that pointer so the fail
+ * branch feeds the real descriptor downstream instead.
+ *   0x147ebdc1c: 49 8b c5 (mov rax,r13) -> 48 89 f8 (mov rax,rdi)
+ * Fail-branch only: the success path jmps over this site.  3-byte exact
+ * fit; kill switch D2_NOSEEDFIX. */
+#define SEEDP_SITE (0x140000000ULL + 0x7ebdc1c)
+static volatile int g_seedp_failures;
+static int seed_path_fix(void)
+{
+    static const u8 want[3] = { 0x49, 0x8b, 0xc5 };
+    static const u8 repl[3] = { 0x48, 0x89, 0xf8 };
+    u8 cur[3];
+    if (getenv("D2_NOSEEDFIX")) {
+        LOGF("seedp: D2_NOSEEDFIX set — fail branch left alone");
+        return 0;
+    }
+    if (direct_peek(SEEDP_SITE, cur, 3) != 0) {
+        if (g_seedp_failures++ % 64 == 0)
+            LOGF("seedp: peek failed at %lx (retrying)", (u64)SEEDP_SITE);
+        return -1;
+    }
+    if (!memcmp(cur, repl, 3)) { LOGF("seedp: already patched"); return 0; }
+    if (memcmp(cur, want, 3)) {
+        if (g_seedp_failures++ % 64 == 0)
+            LOGF("seedp: bytes %02x%02x%02x unexpected at %lx (retrying)",
+                 cur[0], cur[1], cur[2], (u64)SEEDP_SITE);
+        return -1;
+    }
+    if (mprotect((void *)0x147ebd000ULL, 0x1000,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGF("seedp: mprotect failed (errno %d)", errno);
+        return -1;
+    }
+    if (direct_poke(SEEDP_SITE, repl, 3) != 0) {
+        if (g_seedp_failures++ % 64 == 0)
+            LOGF("seedp: direct poke FAILED (retrying)");
+        return -1;
+    }
+    direct_peek(SEEDP_SITE, cur, 3);
+    LOGF("seedp: 0x147ebdc1c mov rax,r13 -> mov rax,rdi (readback %02x%02x%02x)",
+         cur[0], cur[1], cur[2]);
     return 0;
 }
 
@@ -4182,6 +4437,24 @@ static void regi_pokew(u64 addr, const void *buf, size_t n)
  * heap).  The OBJECT lives above rsp (safe from our handler frame);
  * long strings are heap-backed (safe); short SSO inline buffers below
  * rsp are already trashed by the time we run. */
+/* run 386: hexdump DRM runtime code/cells from the probe context — the
+ * string-chain len computation is only visible in DECRYPTED runtime
+ * bytes (the file image is VMP-packed) */
+static void regi_hex(u64 a, int n, const char *tag)
+{
+    u8 b[0x40];
+    char t[0x180];
+    int o = 0, k;
+    if (n > (int)sizeof(b)) n = sizeof(b);
+    if (!regt_peek(a, b, (size_t)n)) {
+        LOGF("regi: %s @%llx UNREADABLE", tag, (unsigned long long)a);
+        return;
+    }
+    for (k = 0; k < n && o < (int)sizeof(t) - 4; k++)
+        o += snprintf(t + o, sizeof(t) - o, "%02x", b[k]);
+    LOGF("regi: %s @%llx = %s", tag, (unsigned long long)a, t);
+}
+
 static void regi_strobj(u64 obj, const char *tag)
 {
     u64 f[4];
@@ -4696,6 +4969,27 @@ static int regi_trap(ucontext_t *uc)
                     LOGF("regi: FIND1 lookup name rdx='%s'", s);
                     regi_strobj(rbp + 0x3d8, "FIND1-nameobj");
                     regi_strobj(rbp + 0xa30, "FIND1-locator");
+                    /* run 386: did the caller's unchecked store land the
+                     * DQFAIL-WIN values in the desc cells, and what do
+                     * the trap-set/opmap sentinels read? */
+                    {
+                        u64 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                        regt_peek(0x14b3128f0, &c0, 8);
+                        regt_peek(0x14b3128f8, &c1, 8);
+                        regt_peek(0x14b3128c0, &c2, 8);
+                        regt_peek(0x14b3128c8, &c3, 8);
+                        LOGF("regi: FIND1 cells f0=%llx f8=%llx "
+                             "c0=%llx c8=%llx",
+                             (unsigned long long)c0,
+                             (unsigned long long)c1,
+                             (unsigned long long)c2,
+                             (unsigned long long)c3);
+                        /* the len writer: code around the nameobj fill
+                         * (FIND1's caller head) and the name-check fn
+                         * entry — decrypted runtime bytes only */
+                        regi_hex(0x147ebdc00, 0x30, "chain@dc00");
+                        regi_hex(0x1480b1ef0, 0x30, "namechk@1ef0");
+                    }
                 } else if (regi_sites[i].a == 0x147ebf4c9) {
                     u64 ent[32];
                     u8 fl = 0;
@@ -4908,6 +5202,105 @@ static int regi_trap(ucontext_t *uc)
                              dstub[0], dstub[1], dstub[2], dstub[3],
                              dstub[4], dstub[5], dstub[6], dstub[7],
                              dstub[8], (unsigned long long)torig2);
+                        /* run 389: the dat-open dispatch faults FETCH
+                         * rip=e0000a00 every time (DERAILHEAL fabricates
+                         * the c000001c AFSTAT sees).  Dump the whole
+                         * dispatch chain IN the probe context: the KUSD
+                         * slot the V3 calls through, the V3 head/logger,
+                         * the r15-setup block, the guard, the body's
+                         * remap2 read, and remap2 row 0x55. */
+                        {
+                            u64 slotv = *(volatile u64 *)0x7ffe1000ULL;
+                            LOGF("regi: AFSTAT slot=%llx",
+                                 (unsigned long long)slotv);
+                            regi_hex(pgx + 0x000, 0x40, "v3head");
+                            regi_hex(pgx + 0x2f0, 0x40, "glog2a");
+                            regi_hex(pgx + 0x3c0, 0x40, "r15setup");
+                            regi_hex(pgx + 0x440, 0x40, "guard1");
+                            regi_hex(pgx + 0x480, 0x40, "guard2");
+                            regi_hex(pgx + 0x4a0, 0x40, "guard3");
+                            regi_hex(pgx + 0x500, 0x40, "bodyhead");
+                            regi_hex(pgx + 0x590, 0x40, "bodyremap");
+                            regi_hex(pgx + 0xf0a0, 0x20, "remap2r55");
+                            /* run 390: the fault is the V3 tail's encoded
+                             * return: r15 at entry = NOT(0xe0000a00) — the
+                             * DRM dispatcher's continuation table holds an
+                             * un-relocated value for this call site.  Dump
+                             * the dispatcher and the call site to locate
+                             * the table, plus the V3 decision block. */
+                            regi_hex(0x1480d99a0, 0x40, "drmdisp1");
+                            regi_hex(0x1480d99e0, 0x40, "drmdisp2");
+                            regi_hex(0x1480d9a20, 0x40, "drmdisp3");
+                            regi_hex(0x1480af6c0, 0x40, "callsite");
+                            regi_hex(pgx + 0x330, 0x40, "decide1");
+                            regi_hex(pgx + 0x370, 0x40, "decide2");
+                            regi_hex(pgx + 0x3b0, 0x40, "decide3");
+                            /* run 391: the dispatcher calls the engine at
+                             * 0x1480B1724 with rcx=<key>, r10=<anchor>;
+                             * the engine reads a table at ~0x14AF6FE0
+                             * (mov r10,[tbl]; shr 48; or magic; cmp) and
+                             * encodes the continuation into r15.  Dump
+                             * both. */
+                            regi_hex(0x1480b1724, 0x40, "engine1");
+                            regi_hex(0x1480b1764, 0x40, "engine2");
+                            regi_hex(0x1480b17a4, 0x40, "engine3");
+                            regi_hex(0x14af6f80, 0x40, "tbl1");
+                            regi_hex(0x14af6fc0, 0x40, "tbl2");
+                            regi_hex(0x14af7000, 0x40, "tbl3");
+                            regi_hex(0x14af7040, 0x40, "tbl4");
+                            {
+                                u64 r15sv = *(volatile u64 *)
+                                            (pgx + 0x370);
+                                u64 r15sv2 = *(volatile u64 *)(pgx + 0x3a0);
+                                LOGF("regi: AFSTAT r15entry=%llx "
+                                     "r15save=%llx",
+                                     (unsigned long long)r15sv,
+                                     (unsigned long long)r15sv2);
+                            }
+                            /* run 392: the dat-open's encoded continuation
+                             * decodes to 0xE0000A00 (un-relocated home-base
+                             * value).  One-shot scan of the dispatcher body
+                             * for (a) the encoded imm 0xFFFFFFFF1FFFF5FF,
+                             * (b) the gate pointer 0x70000000, (c) 'ff 25'
+                             * indirect jmp sites — from those we compute
+                             * the real continuation and patch the imm. */
+                            {
+                                static int scanned;
+                                if (!scanned) {
+                                    scanned = 1;
+                                    const u8 *p = (const u8 *)
+                                                  0x1480d9900ULL;
+                                    size_t n = 0xB00, k;
+                                    for (k = 0; k + 8 <= n; k++) {
+                                        u64 q;
+                                        __builtin_memcpy(&q, p + k, 8);
+                                        if (q == 0xFFFFFFFF1FFFF5FFULL)
+                                            LOGF("regi: DISPATCHER SCAN "
+                                                 "enc-cont imm at "
+                                                 "%llx (+%lx)",
+                                                 (unsigned long long)
+                                                 (0x1480d9900ULL + k),
+                                                 (unsigned long)k);
+                                        if (q == 0x70000000ULL)
+                                            LOGF("regi: DISPATCHER SCAN "
+                                                 "gate ptr at %llx (+%lx)",
+                                                 (unsigned long long)
+                                                 (0x1480d9900ULL + k),
+                                                 (unsigned long)k);
+                                    }
+                                    for (k = 0; k + 6 <= n; k++)
+                                        if (p[k] == 0xff && p[k + 1] == 0x25)
+                                            LOGF("regi: DISPATCHER SCAN "
+                                                 "ff25 at %llx (+%lx) "
+                                                 "disp=%02x%02x%02x%02x",
+                                                 (unsigned long long)
+                                                 (0x1480d9900ULL + k),
+                                                 (unsigned long)k,
+                                                 p[k + 2], p[k + 3],
+                                                 p[k + 4], p[k + 5]);
+                                }
+                            }
+                        }
                         if (g_dyni_sh) {
                             /* totals are indexed by p->idx (arm order:
                              * 1=PG 2=P2 3=P0 4=P5 5=P3 6=P4h 7=P4d
@@ -6019,6 +6412,31 @@ static void gate_segv_handler(int sig, siginfo_t *info, void *uctx_)
      * have the flag set — it is __thread) */
     if (g_regtc_readguard)
         siglongjmp(g_regtc_env, 1);
+    /* lpad stash-block self-heal (run 399): the gate-page builder trashes
+     * the 9-byte stash block at pg+0x11040 between install and dispatch;
+     * a fault with rip inside it means the dispatcher returned correctly
+     * but the block bytes are garbage.  Rewrite them and re-enter at the
+     * block start — the mov+ret then completes the landing contract. */
+    if (page && rip >= page + 0x11040 && rip < page + 0x11049) {
+        static const u8 blk[9] = {
+            0x48, 0x89, 0x04, 0x25,
+            0x00, 0x10, 0x01, 0x70,                   /* mov [pg+0x11000],rax */
+            0xC3                                      /* ret */
+        };
+        static volatile u32 lpad_heals;
+        u32 hn = __sync_fetch_and_add(&lpad_heals, 1);
+        memcpy((void *)(page + 0x11040), blk, sizeof(blk));
+        uc->uc_mcontext.gregs[REG_RIP] = page + 0x11040;
+        if (hn < 8 || (hn & 255) == 0)
+            dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
+                    "[%d] gate-segv: LPADHEAL #%u rip=%llx addr=%llx "
+                    "rax=%llx -> block rewritten, re-enter\n",
+                    (int)getpid(), hn, (unsigned long long)rip,
+                    (unsigned long long)addr,
+                    (unsigned long long)
+                    (u64)uc->uc_mcontext.gregs[REG_RAX]);
+        return;
+    }
     /* regtc page guards: fetch fault on an exec-stripped init page */
     if ((g_regtc_state == 1 || g_regtc_state == 2) &&
         regt_segv(uc, info))
@@ -6731,16 +7149,32 @@ fwd:
                 u64 i0 = (err & 0x10) ? 8 : ((err & 2) ? 1 : 0);
                 if (__sync_fetch_and_add(&c5_logged, 1) == 0) {
                     u64 gr = (u64)uc->uc_mcontext.gregs[REG_RSP];
-                    u64 ra = 0;
+                    u64 ra = 0, head = 0, nod0 = 0, nod1 = 0;
                     mem_peek(gr, &ra, 8);
+                    /* run 404: the engine's keyed-lookup miss writes
+                     * [node+X] with node=NULL.  Dump the key (rcx) and
+                     * the dispatch-tree head (0x14b39aac8) + first two
+                     * nodes to compare against the 391 hit key
+                     * b8afdcdc5b9995c3. */
+                    mem_peek(0x14b39aac8ULL, &head, 8);
+                    if (head)
+                        mem_peek(head, &nod0, 8);
+                    if (nod0)
+                        mem_peek(nod0, &nod1, 8);
                     dprintf(g_segv_fd < 0 ? 2 : g_segv_fd,
                             "[%d] gate-segv: C5DELIVER err=%x i0=%llx "
-                            "rip=%llx addr=%llx rsp=%llx [rsp]=%llx\n",
+                            "rip=%llx addr=%llx rsp=%llx [rsp]=%llx "
+                            "key=%llx tree=%llx/%llx/%llx\n",
                             (int)getpid(), err, (unsigned long long)i0,
                             (unsigned long long)rip,
                             (unsigned long long)addr,
                             (unsigned long long)gr,
-                            (unsigned long long)ra);
+                            (unsigned long long)ra,
+                            (unsigned long long)
+                            (u64)uc->uc_mcontext.gregs[REG_RCX],
+                            (unsigned long long)head,
+                            (unsigned long long)nod0,
+                            (unsigned long long)nod1);
                 }
                 if (vehd_deliver(uc, rip, 0xc0000005, 2, i0, addr))
                     return;
@@ -8227,6 +8661,92 @@ static void *gate_preinstall_thread(void *arg)
             if (builder_gp_nop() == 0)
                 g_gp_nop_done = 1;
         }
+        /* run 388: the desc-query caller's fail branch must feed the
+         * DQFAIL-WIN out-struct downstream, not the blob seed (one-shot) */
+        if (engine_page && !g_seedp_done) {
+            if (seed_path_fix() == 0)
+                g_seedp_done = 1;
+        }
+        /* run 393: the dat-open dispatch's encoded-return hop lands at
+         * 0xE0000A00 (unmapped — the DRM's dispatcher carries an
+         * un-relocated home-base continuation for this call site;
+         * DHEAL0 proved the fault context holds the ENTIRE syscall
+         * convention: rax=0x55 raw ssn, r10/rdx/r8/r9 = args, [rsp] =
+         * the true return, stack args alloc=0 fa=0x80 sh=1 disp=1
+         * opt=0x60 ea=0 ealen=0 at [rsp+0x28..]).  Map the page and put
+         * a one-insn proxy there: jmp [TDT_ORIG] — the wine dispatcher
+         * performs the syscall with the intact state and returns
+         * directly to the true return with the real result. */
+        if (engine_page && !g_lpad_done) {
+            void *lp = mmap((void *)0xE0000000ULL, 0x1000,
+                            PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANONYMOUS |
+                            MAP_FIXED_NOREPLACE, -1, 0);
+            if (lp == (void *)0xE0000000ULL) {
+                /* The wine dispatcher's return contract (run 298, rediscovered
+                 * in 396-397): it pops [entry_rsp] and RETs to that value
+                 * MINUS 0xb, SIGN-EXTENDING the low 32 bits (0xE0000A4B
+                 * became 0xFFFFFFFFE0000A40 in 397 — bit31 set = negative
+                 * i32).  Wine's own return addrs are never negative, so its
+                 * epilogue can sign-extend.  Park the ret on the ENGINE page
+                 * instead: pad = 0x7001104b (positive i32), block at
+                 * pg+0x11040 (RWX) = stash rax at pg+0x11000, ret to the
+                 * true return with rsp at the caller's post-call value. */
+                static const u8 stub[0x58] = {
+                    /* 00 */ 0x48, 0x83, 0xEC, 0x08,             /* sub rsp,8 */
+                    /* 04 */ 0x48, 0xC7, 0x04, 0x24,
+                             0x4B, 0x10, 0x01, 0x70,          /* mov qword [rsp],0x7001104b */
+                    /* 0c */ 0x65, 0x4C, 0x8B, 0x1C, 0x25,
+                             0x70, 0x03, 0x00, 0x00,          /* mov r11,gs:[0x370] */
+                    /* 15 */ 0x48, 0x8B, 0x0C, 0x25,
+                             0xE8, 0x01, 0x00, 0x70,          /* mov rcx,[TAILEXP] */
+                    /* 1d */ 0x4C, 0x39, 0xD9,                /* cmp r11,rcx */
+                    /* 20 */ 0x74, 0x11,                      /* je +0x11 -> 0x33 */
+                    /* 22 */ 0x65, 0x48, 0x89, 0x0C, 0x25,
+                             0x70, 0x03, 0x00, 0x00,          /* mov gs:[0x370],rcx */
+                    /* 2b */ 0xF0, 0xFF, 0x04, 0x25,
+                             0xE0, 0x01, 0x00, 0x70,          /* lock inc [TAILCNT] */
+                    /* 33 */ 0x48, 0x89, 0x04, 0x25,
+                             0x08, 0x10, 0x01, 0x70,          /* mov [pg+0x11008],rax (pre) */
+                    /* 3b */ 0x4C, 0x8B, 0x5C, 0x24, 0x08,   /* mov r11,[rsp+8] */
+                    /* 40 */ 0x4C, 0x89, 0x1C, 0x25,
+                             0x10, 0x10, 0x01, 0x70,          /* mov [pg+0x11010],r11 (ret) */
+                    /* 48 */ 0x4C, 0x89, 0xD3,                /* mov r11,rdx */
+                    /* 4b */ 0xFF, 0x25,
+                             0x4F, 0xFC, 0xFF, 0x8F,          /* jmp *[TDT_ORIG] */
+                    /* 51 */ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+                             0x90                             /* pad to 0x58 */
+                };
+                memcpy((void *)0xE0000A00ULL, stub, sizeof(stub));
+                {   /* the dispatcher's ret target lives on the ENGINE page
+                     * (positive under the i32 sign-extension); copy the
+                     * 9-byte stash block there too. */
+                    static const u8 blk[9] = {
+                        0x48, 0x89, 0x04, 0x25,
+                        0x00, 0x10, 0x01, 0x70,               /* mov [pg+0x11000],rax */
+                        0xC3                                  /* ret */
+                    };
+                    memcpy((void *)0x70011040ULL, blk, sizeof(blk));
+                }
+                *(volatile u64 *)((u8 *)engine_page + 0x11000) =
+                    0xdeadbeefdeadbeefULL;
+                LOGF("lpad: proxy mapped at 0xe0000000, stub 0x49B at "
+                     "0xe0000a00 = pad->0x7001104b+tebfix+jmp[TDT_ORIG]; "
+                     "stashblk@0x70011040 tailexp=%llx (readback "
+                     "%02x%02x%02x)",
+                     (unsigned long long)
+                     *(volatile u64 *)((u8 *)engine_page + TDT_TAILEXP),
+                     *(volatile u8 *)0xE0000A00ULL,
+                     *(volatile u8 *)0xE0000A01ULL,
+                     *(volatile u8 *)0xE0000A06ULL);
+                g_lpad_done = 1;
+            } else {
+                static u32 lpad_fails;
+                if (lpad_fails++ % 32 == 0)
+                    LOGF("lpad: mmap 0xe0000000 FAILED errno=%d "
+                         "(retrying)", errno);
+            }
+        }
         /* regt-prefill: fill the module-dir buffers before the init's
          * getter runs (the primary fix; self-gating, retries per beat) */
         regt_prefill_dir();
@@ -8517,6 +9037,31 @@ static void *gate_preinstall_thread(void *arg)
             }
         }
         peb_housekeeping();
+        /* lpad stash (run 402): the proxy serves EVERY landing — the
+         * first (dat-open) values get overwritten by later dispatches,
+         * so log every CHANGE, rate-limited, not just the first. */
+        if (engine_page) {
+            static u64 last_stash, last_pre, last_ret;
+            static u32 stash_logs;
+            u64 stash = 0, pre = 0, reta = 0;
+            mem_peek(engine_page + 0x11000, &stash, 8);
+            mem_peek(engine_page + 0x11008, &pre, 8);
+            mem_peek(engine_page + 0x11010, &reta, 8);
+            if ((stash != last_stash || pre != last_pre ||
+                 reta != last_ret) &&
+                (stash != 0xdeadbeefdeadbeefULL || pre != 0) &&
+                stash_logs < 24) {
+                LOGF("lpad: #%u stash=%llx pre=%llx ret=%llx",
+                     stash_logs,
+                     (unsigned long long)stash,
+                     (unsigned long long)pre,
+                     (unsigned long long)reta);
+                last_stash = stash;
+                last_pre = pre;
+                last_ret = reta;
+                stash_logs++;
+            }
+        }
         static int diag_beats;
         if (++diag_beats % 400 == 0) {   /* ~every 2s */
             walk_ldr_notifications();
@@ -8533,6 +9078,19 @@ static void *gate_preinstall_thread(void *arg)
                      (unsigned long long)okc, (unsigned long long)failc,
                      (unsigned long long)fwdc, (unsigned long long)badc,
                      (unsigned long long)last);
+                /* lpad stash: the call-[TDT_ORIG] proxy stores the raw
+                 * NTSTATUS of the landpad continuation at pg+0x11000
+                 * (pre-filled 0xdead.. at install); log once when it
+                 * takes any other value. */
+                if (!g_lpad_stash_seen) {
+                    u64 stash = 0;
+                    mem_peek(engine_page + 0x11000, &stash, 8);
+                    if (stash != 0xdeadbeefdeadbeefULL) {
+                        LOGF("lpad: stash=%llx (call-[TDT_ORIG] result)",
+                             (unsigned long long)stash);
+                        g_lpad_stash_seen = 1;
+                    }
+                }
             }
         }
     }
@@ -9166,6 +9724,16 @@ static void hook_all(void)
             void *p = mmap((void *)0x7fff00000000, 0x3000, PROT_READ | PROT_WRITE,
                            MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             LOGF("ksh-low page mmap(0x7fff00000000) -> %p errno=%d", p, p == MAP_FAILED ? errno : 0);
+        }
+        /* run 405: the marshalled-syscall buffers also live at
+         * 0x7fff08000000 (a wine impl write-faulted there,
+         * DERAILREJECT-storming the thread — the healer rightly
+         * refuses a plain missing mapping).  Map the span like the
+         * channel pages above. */
+        {
+            void *p = mmap((void *)0x7fff08000000, 0x20000, PROT_READ | PROT_WRITE,
+                           MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            LOGF("channel-hi page mmap(0x7fff08000000) -> %p errno=%d", p, p == MAP_FAILED ? errno : 0);
         }
         spawn_fake_lsass();
         spawn_console_holder();

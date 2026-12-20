@@ -314,6 +314,36 @@ def _engine_line(eng):
                else ", chosen in Settings"))
 
 
+# A launch with Wine trace channels on (a diagnostics run asks for +seh,
+# which the crashing game then hits many times a second) writes megabytes
+# to minecraft.log every second. Without a bound a single long session
+# once grew it to 71 GB and filled the disk. Past the cap the launcher
+# empties the file: the game keeps writing through its own descriptor at
+# its own offset, so it carries on into the hole left behind and the disk
+# stays near-empty, while only the output since the last emptying remains.
+GAME_LOG_CAP = 512 * 1024 * 1024
+
+_game_log_cap_warned = False
+
+
+def _cap_game_log_size(cap=GAME_LOG_CAP):
+    """Empty minecraft.log once this session has written past ``cap``."""
+    global _game_log_cap_warned
+    log = LOGS / "minecraft.log"
+    try:
+        if log.stat().st_size <= cap:
+            return
+        with open(log, "r+") as stream:
+            stream.truncate(0)
+        if not _game_log_cap_warned:
+            _game_log_cap_warned = True
+            warn("minecraft.log grew past its size cap, so it was emptied "
+                 "to keep the session from filling the disk. The session "
+                 "keeps running; only its log output since now remains.")
+    except OSError:
+        pass
+
+
 def _open_game_log():
     """minecraft.log for this launch, the last launch's kept beside it.
 
@@ -1735,6 +1765,7 @@ def _launch_uwp(lock_fds, edition_entry, gd, exe, on_started=None,
                 game_returned = True
                 break
             except subprocess.TimeoutExpired:
+                _cap_game_log_size()
                 waited = supervision.stop_requested_for()
                 if waited is not None:
                     if not stop_announced:
@@ -2355,6 +2386,7 @@ def _launch_once(lock_fds=(), on_started=None, notices=None, editor=False,
                     reaper.tick()
                 except Exception:
                     pass
+                _cap_game_log_size()
                 waited = supervision.stop_requested_for()
                 if waited is not None:
                     # Asked to stop. Whatever asked usually stopped the game

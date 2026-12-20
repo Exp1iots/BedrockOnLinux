@@ -4,7 +4,7 @@
 # D2_NT_ACP byte-patch installed at patch time. Leaves the winning launch
 # running and reports its pid.
 # Usage: D2_NT_ACP=C0000008 bash d2_retry_launch.sh [logfile-prefix]
-cd ~/Nextcloud/Code/BedrockOnLinux || exit 1
+cd ~/Projects/BedrockOnLinux || exit 1
 PREFIX="${1:-/tmp/d2_ntacp_run}"
 for i in $(seq 1 "${D2_ATTEMPTS:-6}"); do
   echo "=== attempt $i ==="
