@@ -3917,6 +3917,7 @@ typedef struct {
     int hits;
     int maxhits;
     u8 silent;
+    u8 idx;                       /* index into dyni_shared.totals */
     const char *nm;
 } dyni_t;
 
@@ -3949,35 +3950,50 @@ struct dyni_rec {
     u64 ret;
     u64 rsp;
 };
-static struct dyni_rec *g_dyni_ring;
+struct dyni_shared {
+    volatile u64 totals[16];      /* unfiltered hit count per probe idx */
+    volatile u32 seq;             /* ring push counter (filtered) */
+    u32 pad;
+    struct dyni_rec ring[DYNI_RINGN];
+};
+static struct dyni_shared *g_dyni_sh;
+#define DYNI_RING_RINGOFF (256)
 static volatile u32 g_dyni_ring_seq;
 
 static void dyni_ring_setup(void)
 {
-    if (g_dyni_ring)
+    if (g_dyni_sh)
         return;
     int fd = open(DYNI_RINGFILE, O_RDWR | O_CREAT, 0644);
     if (fd < 0)
         return;
-    if (ftruncate(fd, DYNI_RINGN * sizeof(struct dyni_rec)) != 0) {
+    if (ftruncate(fd, 8192) != 0) {
         close(fd);
         return;
     }
-    void *m = mmap(NULL, DYNI_RINGN * sizeof(struct dyni_rec),
-                   PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   fd, 0);
     close(fd);
     if (m == MAP_FAILED)
         return;
-    memset(m, 0, DYNI_RINGN * sizeof(struct dyni_rec));
-    g_dyni_ring = (struct dyni_rec *)m;
+    memset(m, 0, 8192);
+    g_dyni_sh = (struct dyni_shared *)m;
 }
+
+#define DYNI_RING_TOTALS (g_dyni_sh->totals)
+#define DYNI_RING_SEQ    (g_dyni_sh->seq)
+#define DYNI_RING_AT(i)  (*(struct dyni_rec *)((char *)g_dyni_sh + \
+                          DYNI_RING_RINGOFF + (i) * sizeof(struct dyni_rec)))
 
 #define DYNI_MAXHITS 12          /* logging probes */
 #define DYNI_MAXHITS_SILENT 200000
 
 static void dyni_arm_one(dyni_t *p, const char *nm, u64 a, u8 silent)
 {
+    static u8 next_idx;
     u8 chk = 0;
+    if (!p->idx)
+        p->idx = ++next_idx;
     p->nm = nm;
     p->silent = silent;
     p->maxhits = silent ? DYNI_MAXHITS_SILENT : DYNI_MAXHITS;
@@ -4055,21 +4071,22 @@ static void dyni_arm_disp(void)
 __attribute__((destructor)) static void dyni_ring_dump(void)
 {
     u32 n;
-    if (!dyni_on || !g_dyni_ring || !(n = g_dyni_ring_seq))
+    if (!dyni_on || !g_dyni_sh || !(n = g_dyni_sh->seq))
         return;
     LOGF("dyni: ring dump seq=%u", n);
     for (int i = 0; i < DYNI_RINGN; i++) {
+        struct dyni_rec *rp = &DYNI_RING_AT(i);
         char nm[3];
-        nm[0] = (char)(g_dyni_ring[i].tag & 0xff);
-        nm[1] = (char)(g_dyni_ring[i].tag >> 8);
+        nm[0] = (char)(rp->tag & 0xff);
+        nm[1] = (char)(rp->tag >> 8);
         nm[2] = 0;
-        if (!g_dyni_ring[i].seq)
+        if (!rp->seq)
             continue;
         LOGF("dyni: ring[%d] %s seq=%u rax=%llx ret=%llx rsp=%llx",
-             i, nm, g_dyni_ring[i].seq,
-             (unsigned long long)g_dyni_ring[i].rax,
-             (unsigned long long)g_dyni_ring[i].ret,
-             (unsigned long long)g_dyni_ring[i].rsp);
+             i, nm, rp->seq,
+             (unsigned long long)rp->rax,
+             (unsigned long long)rp->ret,
+             (unsigned long long)rp->rsp);
     }
 }
 
@@ -4094,10 +4111,12 @@ static int dyni_trap(ucontext_t *uc)
          * Consuming it (restore/rewind/resume-at-cc) would livelock
          * and starve the DRM handler.  Record the rax and chain. */
         if (p == &dyni_p1) {
-            if (want && g_dyni_ring && p->hits < p->maxhits) {
-                u32 s = __sync_add_and_fetch(&g_dyni_ring_seq, 1);
-                volatile struct dyni_rec *r =
-                    &g_dyni_ring[(s - 1) % DYNI_RINGN];
+            if (g_dyni_sh)
+                __sync_fetch_and_add(&g_dyni_sh->totals[p->idx], 1);
+            if (want && g_dyni_sh && p->hits < p->maxhits) {
+                u32 s = __sync_add_and_fetch(&g_dyni_sh->seq, 1);
+                volatile struct dyni_rec *r = &DYNI_RING_AT((s - 1) %
+                                                            DYNI_RINGN);
                 u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
                 u64 ra = 0;
                 regt_peek(rsp, &ra, 8);
@@ -4117,6 +4136,8 @@ static int dyni_trap(ucontext_t *uc)
              * dispatches pass through untouched: the cc byte was
              * never disturbed, so just re-arm and resume — no
              * regi_write in the hot path (run-258 mprotect lesson) */
+            if (g_dyni_sh)
+                __sync_fetch_and_add(&g_dyni_sh->totals[p->idx], 1);
             p->armed = 1;
             return 1;
         }
@@ -4125,10 +4146,11 @@ static int dyni_trap(ucontext_t *uc)
     regi_write(site, p->orig);
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)site;
     p->hits++;
-    if (p->silent && g_dyni_ring) {
-        u32 s = __sync_add_and_fetch(&g_dyni_ring_seq, 1);
-        volatile struct dyni_rec *r =
-            &g_dyni_ring[(s - 1) % DYNI_RINGN];
+    if (g_dyni_sh)
+        __sync_fetch_and_add(&g_dyni_sh->totals[p->idx], 1);
+    if (p->silent && g_dyni_sh) {
+        u32 s = __sync_add_and_fetch(&g_dyni_sh->seq, 1);
+        volatile struct dyni_rec *r = &DYNI_RING_AT((s - 1) % DYNI_RINGN);
         u64 rsp = (u64)uc->uc_mcontext.gregs[REG_RSP];
         u64 ra = 0;
         regt_peek(rsp, &ra, 8);
